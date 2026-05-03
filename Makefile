@@ -18,7 +18,7 @@ build:
 # Устанавливает в ~/.local/bin (есть в PATH на Arch+illogical-impulse)
 install: build
 	install -Dm755 $(BUILD)/$(BINARY) $(INSTALL)/$(BINARY)
-	@echo "Установлено: $(INSTALL)/$(BINARY)"
+	@echo "Installed: $(INSTALL)/$(BINARY)"
 
 run: build
 	$(BUILD)/$(BINARY)

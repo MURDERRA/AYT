@@ -3,31 +3,28 @@ package player
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 
 	"AYT/m/internal/config"
 	"AYT/m/internal/search"
 )
 
-// NewMPVCmd подготавливает *exec.Cmd для воспроизведения одного видео.
-// Используется с tea.Exec — bubbletea приостанавливает TUI, запускает команду,
-// затем восстанавливает TUI.
+// NewMPVCmd подготавливает *exec.Cmd для tea.ExecProcess.
+// Stream URLs должны быть уже заполнены в video.VideoStream/AudioStream.
 func NewMPVCmd(video search.Result, cfg *config.Config) *exec.Cmd {
-	// Получаем прямой stream URL, используя куки из браузера
-	ctx := context.Background()
-	videoURL, audioURL, err := search.StreamURL(ctx, video.URL, cfg.AudioOnly, "", cfg.Browser)
-	if err != nil || videoURL == "" {
-		// Возвращаем заглушку-команду, которая выведет ошибку
+	if video.VideoStream == "" {
 		return exec.Command("sh", "-c",
-			fmt.Sprintf("echo 'AYT: не удалось получить stream URL: %v'; sleep 2", err))
+			fmt.Sprintf("echo 'AYT: нет stream URL для %q'; sleep 2", video.Title))
 	}
-
-	args := buildMPVArgs(video.Title, videoURL, audioURL, cfg)
+	args := buildMPVArgs(video.Title, video.VideoStream, video.AudioStream, cfg)
 	return exec.Command("mpv", args...)
 }
 
-// PlayPlaylist последовательно воспроизводит видео из плейлиста начиная с startIdx.
-// Используется как обычная блокирующая функция (не через tea.Exec).
+// PlayPlaylist последовательно воспроизводит видео.
+// ВАЖНО: вызывается через tea.ExecProcess — НЕ в обычной горутине.
+// Поэтому каждое видео воспроизводится с помощью exec.Command напрямую,
+// stdin/stdout унаследованы от процесса (bubbletea уже приостановлен).
 func PlayPlaylist(ctx context.Context, videos []search.Result, startIdx int, cfg *config.Config) error {
 	for i := startIdx; i < len(videos); i++ {
 		select {
@@ -36,31 +33,37 @@ func PlayPlaylist(ctx context.Context, videos []search.Result, startIdx int, cfg
 		default:
 		}
 
-		// Получаем прямой stream URL, используя куки из браузера
-		videoURL, audioURL, err := search.StreamURL(ctx, videos[i].URL, cfg.AudioOnly, "", cfg.Browser)
+		video := videos[i]
 
-		if err != nil || videoURL == "" {
-			// Пропускаем недоступное видео и идём дальше
-			continue
+		// Разрешаем stream URL для текущего видео
+		videoStream, audioStream, err := search.StreamURL(ctx, video.URL, cfg.AudioOnly, "", cfg.Browser)
+		if err != nil || videoStream == "" {
+			continue // пропускаем и идём дальше
 		}
 
-		args := buildMPVArgs(videos[i].Title, videoURL, audioURL, cfg)
+		args := buildMPVArgs(video.Title, videoStream, audioStream, cfg)
 		cmd := exec.CommandContext(ctx, "mpv", args...)
-		// mpv получает /dev/tty напрямую: он работает поверх нашего suspended TUI
+
+		// При вызове из tea.ExecProcess терминал уже наш —
+		// stdin/stdout/stderr наследуются автоматически.
+		// Но на всякий случай явно привязываем к tty.
+		if tty, err := os.Open("/dev/tty"); err == nil {
+			cmd.Stdin = tty
+			defer tty.Close()
+		}
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+
 		if err := cmd.Run(); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			// Ненулевой exit (пользователь нажал q в mpv) — переходим к следующему
+			// Ненулевой exit = пользователь нажал q → переходим к следующему
 		}
 	}
 	return nil
 }
 
-
-
-// Если включён режим окна, мы не используем --vo=kitty (который для терминала).
-// Если окно отключено и включена графика kitty, то используем --vo=kitty.
 func buildMPVArgs(title, videoURL, audioURL string, cfg *config.Config) []string {
 	args := []string{
 		fmt.Sprintf("--title=%s", title),
@@ -69,15 +72,20 @@ func buildMPVArgs(title, videoURL, audioURL string, cfg *config.Config) []string
 
 	if cfg.AudioOnly {
 		args = append(args, "--no-video")
-	} else if !cfg.WindowMode && cfg.KittyGraphics {
-		args = append(args, "--vo=kitty")
+	} else if cfg.WindowMode {
+		// Отдельное окно — mpv создаёт свой GUI-контекст, не трогает терминал.
+		// Это единственный надёжный режим без зависания TUI.
+		// --vo=kitty/--vo=tct оставляют мусор в буфере терминала при выходе.
+		// Nothing to add — mpv по умолчанию откроет окно.
+	} else {
+		// Инлайн-режим: используем --vo=tct (TrueColor Terminal) вместо kitty.
+		// tct безопаснее kitty: при выходе не оставляет незакрытых escape-сессий.
+		args = append(args, "--vo=tct")
 	}
 
-	// Если есть отдельный аудио-поток (DASH), передаём его через --audio-file
 	if audioURL != "" {
 		args = append(args, "--audio-file="+audioURL)
 	}
-
 	args = append(args, cfg.MPVArgs...)
 	args = append(args, videoURL)
 	return args

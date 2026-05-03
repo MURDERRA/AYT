@@ -9,14 +9,15 @@ import (
 )
 
 type Config struct {
-	Browser      string   `yaml:"browser"`       // "firefox", "chrome", "firefox-beta", "chrome-dev", etc.
-	Player       string   `yaml:"player"`        // "mpv"
-	AudioOnly    bool     `yaml:"audio_only"`
-	KittyGraphics bool    `yaml:"kitty_graphics"` // use kitty protocol for thumbnails
-	WindowMode   bool     `yaml:"window_mode"`   // true = separate window, false = inline in terminal
-	CookiesDir   string   `yaml:"cookies_dir"`   // dir to store temp cookie files
-	MaxResults   int      `yaml:"max_results"`
-	MPVArgs      []string `yaml:"mpv_args"`
+	Browser       string   `yaml:"browser"`
+	Player        string   `yaml:"player"`
+	AudioOnly     bool     `yaml:"audio_only"`
+	KittyGraphics bool     `yaml:"kitty_graphics"`
+	SixelGraphics bool     `yaml:"sixel_graphics"`
+	WindowMode    bool     `yaml:"window_mode"`
+	CookiesDir    string   `yaml:"cookies_dir"`
+	MaxResults    int      `yaml:"max_results"`
+	MPVArgs       []string `yaml:"mpv_args"`
 }
 
 func Default() *Config {
@@ -24,8 +25,9 @@ func Default() *Config {
 		Browser:       "firefox",
 		Player:        "mpv",
 		AudioOnly:     false,
-		KittyGraphics: true,
-		WindowMode:    true, // default to separate window
+		KittyGraphics: false,
+		SixelGraphics: true,
+		WindowMode:    true,
 		MaxResults:    20,
 		MPVArgs:       []string{},
 	}
@@ -33,12 +35,10 @@ func Default() *Config {
 
 func Load() (*Config, error) {
 	cfg := Default()
-
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return cfg, nil
 	}
-
 	path := filepath.Join(dir, "ayt", "config.yaml")
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -47,16 +47,13 @@ func Load() (*Config, error) {
 		}
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
-
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parsing config: %w", err)
 	}
-
 	if cfg.CookiesDir == "" {
 		cacheDir, _ := os.UserCacheDir()
 		cfg.CookiesDir = filepath.Join(cacheDir, "ayt", "cookies")
 	}
-
 	return cfg, nil
 }
 
