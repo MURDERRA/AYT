@@ -22,6 +22,10 @@ type Result struct {
 	Description  string
 	ThumbnailURL string
 	IsLive       bool
+
+	// Resolved stream URLs — заполняются после вызова StreamURL
+	VideoStream string
+	AudioStream string
 }
 
 func (r Result) DurationStr() string {
@@ -51,7 +55,6 @@ func (r Result) ViewCountStr() string {
 }
 
 // Search выполняет поиск или разбирает URL (видео / плейлист).
-// cookiesFile может быть пустой строкой, browser используется для --cookies-from-browser.
 func Search(ctx context.Context, query string, maxResults int, cookiesFile string, browser string) ([]Result, error) {
 	args := []string{
 		"--flat-playlist",
@@ -67,10 +70,8 @@ func Search(ctx context.Context, query string, maxResults int, cookiesFile strin
 	}
 
 	if isURL(query) {
-		// Прямой URL — берём без ytsearch
 		args = append(args, query)
 	} else {
-		// Поиск через yt-dlp default-search
 		args = append(args,
 			"--default-search", fmt.Sprintf("ytsearch%d", maxResults),
 			query,
@@ -119,17 +120,16 @@ func StreamURL(ctx context.Context, videoURL string, audioOnly bool, cookiesFile
 
 // ── internal ──────────────────────────────────────────────────────────────────
 
-// ytdlpEntry соответствует JSON-строке, которую печатает yt-dlp с нашим --print шаблоном.
 type ytdlpEntry struct {
 	ID          string      `json:"id"`
 	Title       string      `json:"title"`
 	Channel     string      `json:"channel"`
-	Duration    interface{} `json:"duration"` // float64 или null
+	Duration    interface{} `json:"duration"`
 	ViewCount   interface{} `json:"view_count"`
 	LikeCount   interface{} `json:"like_count"`
 	Description string      `json:"description"`
 	Thumbnail   string      `json:"thumbnail"`
-	IsLive      interface{} `json:"is_live"` // bool или null
+	IsLive      interface{} `json:"is_live"`
 }
 
 func runYtdlp(ctx context.Context, args []string) ([]Result, error) {
@@ -144,7 +144,6 @@ func runYtdlp(ctx context.Context, args []string) ([]Result, error) {
 
 	var results []Result
 	scanner := bufio.NewScanner(stdout)
-	// Увеличиваем буфер на случай длинных описаний
 	scanner.Buffer(make([]byte, 256*1024), 256*1024)
 
 	for scanner.Scan() {
@@ -154,7 +153,7 @@ func runYtdlp(ctx context.Context, args []string) ([]Result, error) {
 		}
 		var e ytdlpEntry
 		if err := json.Unmarshal([]byte(line), &e); err != nil {
-			continue // пропускаем битые строки
+			continue
 		}
 		if e.ID == "" {
 			continue
@@ -177,7 +176,6 @@ func runYtdlp(ctx context.Context, args []string) ([]Result, error) {
 		results = append(results, r)
 	}
 
-	// Ждём завершения; ненулевой exit не обязательно ошибка (e.g. пустой плейлист)
 	_ = cmd.Wait()
 
 	if len(results) == 0 && ctx.Err() != nil {

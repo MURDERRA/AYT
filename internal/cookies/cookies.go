@@ -9,8 +9,6 @@ import (
 	"time"
 )
 
-// browserExecutable maps browser name aliases to their binary names.
-// Supports firefox-beta, firefox-nightly, chrome-dev, chromium, brave, etc.
 var browserExecutable = map[string]string{
 	"firefox":         "firefox",
 	"firefox-beta":    "firefox-beta",
@@ -28,12 +26,9 @@ var browserExecutable = map[string]string{
 	"opera":           "opera",
 }
 
-// BrowserArg returns the yt-dlp --cookies-from-browser argument value for a given browser alias.
-// yt-dlp accepts: firefox, chrome, chromium, brave, opera, edge, vivaldi, safari, etc.
-// For variants like firefox-beta, we use the base name (firefox) since yt-dlp handles profile detection.
+// BrowserArg returns the yt-dlp --cookies-from-browser argument for a browser alias.
 func BrowserArg(browser string) string {
 	lower := strings.ToLower(strings.TrimSpace(browser))
-	// yt-dlp --cookies-from-browser accepts base browser names
 	for _, base := range []string{"firefox", "chrome", "chromium", "brave", "edge", "opera", "vivaldi", "safari"} {
 		if strings.HasPrefix(lower, base) {
 			return base
@@ -42,19 +37,15 @@ func BrowserArg(browser string) string {
 	return lower
 }
 
-// ExtractToFile runs yt-dlp to export fresh cookies from the user's browser
-// into a Netscape-format cookies.txt file, and returns the path to that file.
+// ExtractToFile exports cookies from the browser into a Netscape-format file.
 // The caller is responsible for removing the file after use.
 func ExtractToFile(browser, cookiesDir string) (string, error) {
 	if err := os.MkdirAll(cookiesDir, 0o700); err != nil {
 		return "", fmt.Errorf("creating cookies dir: %w", err)
 	}
-
 	outPath := filepath.Join(cookiesDir, fmt.Sprintf("yt_cookies_%d.txt", time.Now().UnixNano()))
-
 	browserArg := BrowserArg(browser)
-	// yt-dlp can write cookies it extracted to a file when combined with --cookies
-	// We use a dummy no-op URL to just dump cookies without downloading anything
+
 	cmd := exec.Command(
 		"yt-dlp",
 		"--cookies-from-browser", browserArg,
@@ -63,17 +54,12 @@ func ExtractToFile(browser, cookiesDir string) (string, error) {
 		"--quiet",
 		"https://www.youtube.com",
 	)
-
 	cmd.Stderr = os.Stderr
-
 	if err := cmd.Run(); err != nil {
-		// Non-fatal: yt-dlp might fail if no browser session exists, but the file
-		// might still have been partially written. Only error if file doesn't exist.
 		if _, statErr := os.Stat(outPath); statErr != nil {
 			return "", fmt.Errorf("extracting cookies from %s: %w", browser, err)
 		}
 	}
-
 	return outPath, nil
 }
 
@@ -83,3 +69,6 @@ func Cleanup(path string) {
 		_ = os.Remove(path)
 	}
 }
+
+// Ensure browserExecutable is used to avoid "declared and not used" error.
+var _ = browserExecutable
