@@ -1105,59 +1105,42 @@ func overlayCenter(base, overlay string, w, h int) string {
 
 // ── Playlist runner ───────────────────────────────────────────────────────────
 
+// playlistRunner запускает mpv напрямую с несколькими URL.
+// mpv имеет встроенную поддержку yt-dlp (ytdl backend) и сам резолвит
+// YouTube-ссылки — никакого shell-скрипта, никакого экранирования.
 func playlistRunner(playlist []search.Result, startIdx int, cfg *config.Config) *exec.Cmd {
-	var sb strings.Builder
-	sb.WriteString("#!/bin/sh\n")
-	for i := startIdx; i < len(playlist); i++ {
-		video := playlist[i]
-		format := "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
-		if cfg.AudioOnly {
-			format = "bestaudio[ext=m4a]/bestaudio/best"
-		}
-		ytArgs := fmt.Sprintf("yt-dlp -g -f %s --no-warnings --quiet", shellQ(format))
-		if cfg.Browser != "" {
-			ytArgs += " --cookies-from-browser " + shellQ(cfg.Browser)
-		}
-		ytArgs += " " + shellQ(video.URL)
-		mpvArgs := buildMPVArgsShell(video.Title, cfg)
-		sb.WriteString(fmt.Sprintf(
-			"printf '\\033[1mPlaying: %%s\\033[0m\\n' %s\n"+
-				"_U=$(%s) || { printf 'Skip: %%s\\n' %s; continue 2>/dev/null || true; }\n"+
-				"_V=$(printf '%%s' \"$_U\" | head -1)\n"+
-				"_A=$(printf '%%s' \"$_U\" | sed -n '2p')\n"+
-				"if [ -n \"$_A\" ] && [ \"$_A\" != \"$_V\" ]; then\n"+
-				"  mpv %s --audio-file=\"$_A\" \"$_V\"\n"+
-				"else\n"+
-				"  mpv %s \"$_V\"\n"+
-				"fi\n",
-			shellQ(video.Title), ytArgs, shellQ(video.Title), mpvArgs, mpvArgs,
-		))
+	args := []string{
+		"--really-quiet",
+		"--ytdl", // явно включаем yt-dlp backend (обычно включён по умолчанию)
 	}
-	tmp, err := os.CreateTemp("", "ayt-playlist-*.sh")
-	if err != nil {
-		return exec.Command("sh", "-c", "echo 'AYT: cannot create playlist script'; sleep 2")
-	}
-	tmp.WriteString(sb.String())
-	tmp.Close()
-	os.Chmod(tmp.Name(), 0o700)
-	return exec.Command("sh", tmp.Name())
-}
 
-func buildMPVArgsShell(title string, cfg *config.Config) string {
-	args := fmt.Sprintf("--title=%s --really-quiet", shellQ(title))
 	if cfg.AudioOnly {
-		args += " --no-video"
+		args = append(args, "--no-video")
 	} else if !cfg.WindowMode {
-		args += " --vo=tct"
+		args = append(args, "--vo=tct")
 	}
-	for _, a := range cfg.MPVArgs {
-		args += " " + shellQ(a)
-	}
-	return args
-}
 
-func shellQ(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+	// Формат через ytdl-format
+	format := "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+	if cfg.AudioOnly {
+		format = "bestaudio[ext=m4a]/bestaudio/best"
+	}
+	args = append(args, "--ytdl-format="+format)
+
+	// Cookies из браузера
+	if cfg.Browser != "" {
+		args = append(args, "--ytdl-raw-options-append=cookies-from-browser="+cfg.Browser)
+	}
+
+	// Пользовательские аргументы
+	args = append(args, cfg.MPVArgs...)
+
+	// URL начиная с выбранного видео
+	for i := startIdx; i < len(playlist); i++ {
+		args = append(args, playlist[i].URL)
+	}
+
+	return exec.Command("mpv", args...)
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -1220,7 +1203,6 @@ func minInt(a, b int) int {
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 func main() {
-	cleanupOldPlaylists()
 	cfg, err := config.Load()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "AYT: config error: %v\n", err)
@@ -1230,15 +1212,5 @@ func main() {
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "AYT: %v\n", err)
 		os.Exit(1)
-	}
-}
-
-func cleanupOldPlaylists() {
-	tmpDir := os.TempDir()
-	entries, _ := os.ReadDir(tmpDir)
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "ayt-playlist-") && strings.HasSuffix(e.Name(), ".sh") {
-			os.Remove(tmpDir + "/" + e.Name())
-		}
 	}
 }
