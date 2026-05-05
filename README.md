@@ -1,73 +1,83 @@
-# AYT — Another YouTube TUI
+# TuiTube
 
-TUI для YouTube на Go с поддержкой Sixel-превью и быстрым воспроизведением через mpv.
+Another one TUI for YouTube. But! It supports images and playlist playing! It uses cookies for searching & playing videos, but it doesn't send them anywhere (code is in front of you), so there's nothing to worry about.
 
-## Зависимости
+## Dependencies
 
-```
+Arch linux
+
+```sh
 sudo pacman -S go mpv yt-dlp chafa
 ```
 
-`chafa` нужен для символьного fallback превью (если терминал не поддерживает Sixel).
+Debian/Ubuntu
 
-## Установка
+```sh
+sudo apt update
+sudo apt install golang-go mpv yt-dlp chafa
+```
+
+`chafa` is used for preview rendring if sixels doesn't work
+
+## Installation
 
 ```fish
 go mod download
 make install   # → ~/.local/bin/ayt
 ```
 
-## Запуск
+## Usage
 
 ```fish
 ayt
 ```
 
-## Управление
+## Controls
 
-| Клавиша | Действие |
-|---------|----------|
-| `Enter` / `p` | Воспроизвести выбранное видео |
-| `↑` / `↓` / `j` / `k` | Навигация |
-| `Tab` | Открыть плейлист поиска |
-| `P` | Воспроизвести весь плейлист с текущей позиции |
-| `s` | Настройки |
-| `q` / `Ctrl+C` | Выйти |
-| `Esc` | Назад |
+| Key                   | Action                                 |
+| --------------------- | -------------------------------------- |
+| `Enter` / `p`         | Play selected video                    |
+| `↑` / `↓` / `j` / `k` | Navigation                             |
+| `Tab`                 | Open search results as playlist        |
+| `P`                   | Play entire playlist from current item |
+| `s`                   | Settings                               |
+| `q` / `Ctrl+C`        | Quit                                   |
+| `Esc`                 | Back                                   |
 
-## Настройки (клавиша `s`)
+## Settings (key `s`)
 
-- **Window Mode** — отдельное окно mpv (рекомендуется) или inline через `--vo=tct`
-- **Audio Only** — только аудио
-- **Preview** — sixel (нативные изображения) или symbols (ASCII через chafa)
-- **Browser** — браузер для cookie авторизации YouTube
+- **Window Mode** — separate mpv window (recommended) or inline via `--vo=tct`
+- **Audio Only** — audio only mode
+- **Preview** — sixel (native images) or symbols (ASCII via chafa)
+- **Browser** — browser for YouTube cookie authentication
 
-## Превью (Sixel)
+## Preview (Sixel)
 
-Sixel поддерживают:
-- **foot** (дефолтный терминал Hyprland) ✓
+Sixel support:
+
+- **foot** (default Hyprland terminal) ✓
 - **WezTerm** ✓
 - **mlterm** ✓
 
-Kitty и Alacritty — **не поддерживают** Sixel. Для них используется chafa symbols fallback.
+Kitty and Alacritty — **do not support** Sixel. For them, chafa symbols fallback is used.
 
-## Почему зависает TUI при выходе из mpv
+## Why TUI hangs when exiting mpv
 
-Проблема была в том, что `yt-dlp` вызывался **внутри** `tea.ExecProcess` — 
-это блокировало TUI на время разрешения stream URL (минуты).
+The problem was that `yt-dlp` was called **inside** `tea.ExecProcess` —
+this blocked the TUI while resolving stream URL (minutes).
 
-**Исправление**: stream URL разрешается заранее в фоновой горутине (`tea.Cmd`), 
-а `tea.ExecProcess` получает уже готовый URL и запускает mpv мгновенно.
+**Fix**: stream URL is resolved beforehand in a background goroutine (`tea.Cmd`),
+and `tea.ExecProcess` receives an already-ready URL and launches mpv instantly.
 
-## Конфиг
+## Config
 
 `~/.config/ayt/config.yaml`:
 
 ```yaml
-browser: firefox        # браузер для cookies YouTube
+browser: firefox        # browser for YouTube cookies
 audio_only: false
-window_mode: true       # true = отдельное окно, false = inline (--vo=tct)
-kitty_graphics: false   # true = Sixel превью, false = chafa symbols
+window_mode: true       # true = separate window, false = inline (--vo=tct)
+kitty_graphics: false   # true = Sixel preview, false = chafa symbols
 max_results: 20
 mpv_args: []
 ```

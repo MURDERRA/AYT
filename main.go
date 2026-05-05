@@ -98,10 +98,10 @@ type (
 		results  []search.Result
 		query    string
 		fetched  int
-		isAppend bool // true = загрузили ещё, false = новый поиск
+		isAppend bool
 	}
 	searchErrMsg    struct{ err error }
-	thumbReadyMsg   struct{ videoID, art string }
+	thumbReadyMsg   struct{ videoID, art, errMsg string }
 	playbackDoneMsg struct{ err error }
 
 	loadStreamDoneMsg struct {
@@ -121,14 +121,14 @@ type (
 type viewMode int
 
 const (
-	modeSearch   viewMode = iota // поле ввода активно, все клавиши идут в него
-	modeResults                  // выбор из результатов поиска
-	modeAction                   // оверлей быстрых действий (Esc из modeSearch)
-	modeHelp                     // справка по клавишам
-	modePlaylist                 // просмотр плейлиста
-	modeSettings                 // настройки
-	modeLoading                  // ожидание stream URL
-	modeError                    // диалог ошибки
+	modeSearch viewMode = iota
+	modeResults
+	modeAction
+	modeHelp
+	modePlaylist
+	modeSettings
+	modeLoading
+	modeError
 )
 
 type loadingState struct {
@@ -156,16 +156,16 @@ type model struct {
 	cfg            *config.Config
 	thumb          *thumbnail.Renderer
 	mode           viewMode
-	prevMode       viewMode // для возврата из action/help
+	prevMode       viewMode
 	input          textinput.Model
 	spinner        spinner.Model
 	results        []search.Result
 	cursor         int
-	searching      bool   // идёт поиск
-	loadingMore    bool   // идёт подгрузка
-	noMoreResults  bool   // yt-dlp вернул столько же, сколько просили — больше нет
-	searchQuery    string // текущий запрос
-	fetchedCount   int    // сколько результатов запрашивали у yt-dlp
+	searching      bool
+	loadingMore    bool
+	noMoreResults  bool
+	searchQuery    string
+	fetchedCount   int
 	playlist       []search.Result
 	playlistIdx    int
 	playlistName   string
@@ -174,18 +174,18 @@ type model struct {
 	thumbHeight    int
 	width          int
 	height         int
-	errMsg         string // ошибка поиска
+	errMsg         string
 	settings       []settingItem
 	settingsCursor int
 	loadState      *loadingState
 	errState       *errorState
 }
 
-const loadStep = 50 // сколько добавлять при "загрузить ещё"
+const loadStep = 50
 
 func newModel(cfg *config.Config) model {
 	ti := textinput.New()
-	ti.Placeholder = "Введите запрос и нажмите Enter для поиска..."
+	ti.Placeholder = "Enter query and press Enter to search..."
 	ti.Focus()
 	ti.CharLimit = 512
 
@@ -303,8 +303,6 @@ func (m *model) rebuildThumb() {
 	m.thumbCache = make(map[string]string)
 }
 
-// ── Init ──────────────────────────────────────────────────────────────────────
-
 func (m model) Init() tea.Cmd {
 	return tea.Batch(textinput.Blink, m.spinner.Tick)
 }
@@ -319,7 +317,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.thumbWidth = clampInt(msg.Width/4-4, 20, 60)
-		m.thumbHeight = clampInt(msg.Height/3, 10, 30)
+		m.thumbHeight = clampInt(msg.Height/3-4, 6, 18)
 
 	case tea.KeyMsg:
 		switch m.mode {
@@ -348,7 +346,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.fetchedCount = msg.fetched
 
 		if msg.isAppend {
-			// Подгрузка: если yt-dlp вернул не больше чем уже было — больше нет
+			// Append to existing results
 			if len(msg.results) <= len(m.results) {
 				m.noMoreResults = true
 			} else {
@@ -356,12 +354,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.noMoreResults = false
 			}
 		} else {
-			// Новый поиск
+			// New search
 			m.results = msg.results
 			m.cursor = 0
 			m.noMoreResults = len(msg.results) < msg.fetched
 			if len(m.results) > 0 {
-				// Автоматически переходим в режим выбора результатов
+				// Automatically go to results mode
 				m.mode = modeResults
 				cmds = append(cmds, m.cmdFetchThumb(0))
 			}
@@ -374,7 +372,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errMsg = msg.err.Error()
 
 	case thumbReadyMsg:
-		m.thumbCache[msg.videoID] = msg.art
+		if msg.errMsg != "" {
+			m.thumbCache[msg.videoID] = "ERR:" + msg.errMsg
+		} else {
+			m.thumbCache[msg.videoID] = msg.art
+		}
 
 	case loadStreamDoneMsg:
 		if msg.err != nil {
@@ -407,7 +409,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		)
 
 	case playbackDoneMsg:
-		// Возвращаем фокус на поле поиска если в modeSearch
+		// Return focus to search bar
 		if m.mode == modeSearch {
 			cmds = append(cmds, m.input.Focus())
 		}
@@ -418,7 +420,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, cmd)
 	}
 
-	// Текстовый ввод обновляем только в режиме поиска
+	// Update text only in search mode
 	if m.mode == modeSearch {
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
@@ -428,11 +430,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-// updateSearch — режим ввода поиска.
-// ВСЕ клавиши идут в textinput, кроме:
+// updateSearch — input search
+// All kyes go to textinput except:
 //   - Esc → modeAction
-//   - ↓ → modeResults (если есть результаты)
-//   - Enter → запустить поиск
+//   - ↓ → modeResults (if results exist)
+//   - Enter → start search
 func (m model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
@@ -459,17 +461,15 @@ func (m model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.fetchedCount = loadStep
 			return m, m.cmdSearch(q, loadStep, false)
 		}
-		// Если поле пустое — ничего не делаем
 		return m, nil
 	}
 
-	// Все остальные клавиши идут в textinput
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	return m, cmd
 }
 
-// updateResults — навигация по результатам поиска.
+// updateResults — navigation in results list
 func (m model) updateResults(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
@@ -478,7 +478,7 @@ func (m model) updateResults(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case "esc":
-		// Назад в поиск
+		// Return to search
 		m.mode = modeSearch
 		m.input.Focus()
 		return m, textinput.Blink
@@ -493,7 +493,7 @@ func (m model) updateResults(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.cursor < len(m.results)-1 {
 			m.cursor++
 			cmds = append(cmds, m.cmdFetchThumb(m.cursor))
-			// Подгрузка ещё результатов при достижении конца
+			// Get more results if we're near the end
 			if m.cursor >= len(m.results)-3 && !m.loadingMore && !m.noMoreResults && m.searchQuery != "" {
 				m.loadingMore = true
 				newCount := m.fetchedCount + loadStep
@@ -516,7 +516,7 @@ func (m model) updateResults(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "/":
-		// Вернуться к поиску, очистить поле для нового запроса
+		// Return to search, clear field for new query
 		m.mode = modeSearch
 		m.input.Focus()
 		m.input.SetValue("")
@@ -531,14 +531,14 @@ func (m model) updateResults(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-// updateAction — оверлей быстрых действий (после Esc из поиска).
+// updateAction — quick actions (after Esc from search).
 func (m model) updateAction(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+c", "q", "Q":
 		return m, tea.Quit
 
 	case "esc":
-		// Назад в предыдущий режим
+		// Return to previous mode
 		m.mode = m.prevMode
 		if m.mode == modeSearch {
 			m.input.Focus()
@@ -558,14 +558,14 @@ func (m model) updateAction(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "/":
-		// Новый поиск
+		// New search
 		m.mode = modeSearch
 		m.input.Focus()
 		m.input.SetValue("")
 		return m, textinput.Blink
 
 	case "r":
-		// Вернуться к результатам если они есть
+		// Return to results if they exist
 		if len(m.results) > 0 {
 			m.mode = modeResults
 			return m, nil
@@ -578,7 +578,7 @@ func (m model) updateAction(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// updateHelp — окно справки.
+// updateHelp — help mode
 func (m model) updateHelp(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "q", "?", "h":
@@ -701,8 +701,8 @@ func (m model) updateError(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 // ── Commands ──────────────────────────────────────────────────────────────────
 
-// cmdSearch запрашивает `count` результатов для query.
-// isAppend=true означает подгрузку ещё к существующим результатам.
+// cmdSearch gets <count> results for query.
+// isAppend=true means append to existing results.
 func (m model) cmdSearch(query string, count int, isAppend bool) tea.Cmd {
 	cfg := m.cfg
 	return func() tea.Msg {
@@ -735,8 +735,12 @@ func (m model) cmdFetchThumbFor(r search.Result) tea.Cmd {
 	th := m.thumb
 	tw, thr := m.thumbWidth, m.thumbHeight
 	return func() tea.Msg {
-		art, _ := th.Render(r.ThumbnailURL, tw, thr)
-		return thumbReadyMsg{videoID: r.ID, art: art}
+		art, err := th.Render(r.ThumbnailURL, tw, thr)
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
+		return thumbReadyMsg{videoID: r.ID, art: art, errMsg: errMsg}
 	}
 }
 
@@ -751,7 +755,10 @@ func (m model) startVideoLoading(video search.Result) (tea.Model, tea.Cmd) {
 func (m model) cmdLoadStream(ctx context.Context, video search.Result) tea.Cmd {
 	cfg := m.cfg
 	return func() tea.Msg {
-		type res struct{ vs, as string; err error }
+		type res struct {
+			vs, as string
+			err    error
+		}
 		ch := make(chan res, 1)
 		go func() {
 			vs, as, err := search.StreamURL(ctx, video.URL, cfg.AudioOnly, "", cfg.Browser)
@@ -782,7 +789,7 @@ func (m model) View() string {
 		return "Initializing..."
 	}
 
-	// Модальные оверлеи поверх базового view
+	// Modal overlay above basic view
 	switch m.mode {
 	case modeLoading:
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.viewLoading())
@@ -801,7 +808,7 @@ func (m model) View() string {
 	return m.viewBase()
 }
 
-// viewBase рисует основной экран в зависимости от режима.
+// viewBase draws the main screen depending on the mode.
 func (m model) viewBase() string {
 	switch m.mode {
 	case modePlaylist:
@@ -813,11 +820,11 @@ func (m model) viewBase() string {
 	}
 }
 
-// viewSearchResults — единый экран поиска + результатов.
+// viewSearchResults — unified search + results screen.
 func (m model) viewSearchResults() string {
 	var b strings.Builder
 
-	// Строка поиска — рамка подсвечивается когда активна
+	// Search bar — border is highlighted when active
 	inputView := m.input.View()
 	var searchBox string
 	if m.mode == modeSearch {
@@ -827,31 +834,31 @@ func (m model) viewSearchResults() string {
 	}
 	b.WriteString(searchBox + "\n")
 
-	// Подсказка под строкой поиска
+	// Hint below search bar
 	if m.mode == modeSearch {
 		if m.searching {
-			b.WriteString(" " + m.spinner.View() + " Поиск...\n")
+			b.WriteString(" " + m.spinner.View() + " Searching...\n")
 		} else if m.errMsg != "" {
 			b.WriteString(" " + errorStyle.Render("✗ "+m.errMsg) + "\n")
 		} else if len(m.results) == 0 {
-			b.WriteString(" " + dimStyle.Render("Enter — поиск  ·  ↓ — к результатам  ·  Esc — меню действий") + "\n")
+			b.WriteString(" " + dimStyle.Render("Enter — search  ·  ↓ — to results  ·  Esc — menu") + "\n")
 		} else {
-			b.WriteString(" " + dimStyle.Render(fmt.Sprintf("%d результатов  ·  ↓ — к результатам  ·  Esc — меню", len(m.results))) + "\n")
+			b.WriteString(" " + dimStyle.Render(fmt.Sprintf("%d results  ·  ↓ — to results  ·  Esc — menu", len(m.results))) + "\n")
 		}
 	} else {
-		// modeResults: показываем статус справа
+		// modeResults: show status on right
 		statusParts := []string{}
 		if m.loadingMore {
-			statusParts = append(statusParts, m.spinner.View()+" загружаем ещё...")
+			statusParts = append(statusParts, m.spinner.View()+" loading more...")
 		} else if m.noMoreResults {
-			statusParts = append(statusParts, okStyle.Render("✓ все результаты загружены"))
+			statusParts = append(statusParts, okStyle.Render("✓ all results loaded"))
 		}
 		status := ""
 		if len(statusParts) > 0 {
 			status = " · " + strings.Join(statusParts, " ")
 		}
 		b.WriteString(" " + dimStyle.Render(fmt.Sprintf(
-			"%d результатов%s  ·  ↑/↓ навигация  ·  Enter воспроизвести  ·  / новый поиск  ·  Esc меню",
+			"%d results%s  ·  ↑/↓ navigate  ·  Enter play  ·  / new search  ·  Esc menu",
 			len(m.results), status)) + "\n")
 	}
 
@@ -859,7 +866,7 @@ func (m model) viewSearchResults() string {
 		return b.String()
 	}
 
-	// Список + превью
+	// List + preview
 	listW := m.width * 2 / 3
 	prevW := m.width - listW - 3
 	b.WriteString(lipgloss.JoinHorizontal(lipgloss.Top,
@@ -872,11 +879,11 @@ func (m model) viewSearchResults() string {
 
 func (m model) viewLoading() string {
 	var b strings.Builder
-	b.WriteString(m.spinner.View() + " Получаем stream URL...\n\n")
+	b.WriteString(m.spinner.View() + " Fetching stream URL...\n\n")
 	if m.loadState != nil && m.loadState.video.Title != "" {
 		b.WriteString(dimStyle.Render(truncateRunes(m.loadState.video.Title, 44)) + "\n\n")
 	}
-	b.WriteString(dimStyle.Render("Esc для отмены"))
+	b.WriteString(dimStyle.Render("Esc to cancel"))
 	return modalBorderStyle.Width(52).Render(b.String())
 }
 
@@ -885,7 +892,7 @@ func (m model) viewError() string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString(modalErrorStyle.Render("Ошибка") + "\n\n")
+	b.WriteString(modalErrorStyle.Render("Error") + "\n\n")
 	errText := m.errState.msg
 	if m.errState.err != nil && errText == "" {
 		errText = m.errState.err.Error()
@@ -900,26 +907,26 @@ func (m model) viewError() string {
 		}
 	}
 	b.WriteString(lipgloss.JoinHorizontal(lipgloss.Center, btns...) + "\n")
-	b.WriteString(dimStyle.Render("\nEnter/Space выбрать  ·  ←/→ переключить"))
+	b.WriteString(dimStyle.Render("\nEnter/Space select  ·  ←/→ switch"))
 	return modalBorderStyle.Width(60).Render(b.String())
 }
 
-// viewAction — оверлей меню быстрых действий.
+// viewAction — action menu overlay.
 func (m model) viewAction() string {
 	type kv struct{ key, desc string }
 	actions := []kv{
-		{"/", "новый поиск"},
-		{"s", "настройки"},
-		{"?  h", "справка по клавишам"},
-		{"q", "выход"},
-		{"Esc", "назад"},
+		{"/", "new search"},
+		{"s", "settings"},
+		{"?  h", "help"},
+		{"q", "quit"},
+		{"Esc", "back"},
 	}
 	if len(m.results) > 0 {
-		actions = append([]kv{{"r", "к результатам"}}, actions...)
+		actions = append([]kv{{"r", "to results"}}, actions...)
 	}
 
 	var b strings.Builder
-	b.WriteString(titleStyle.Render("Действия") + "\n\n")
+	b.WriteString(titleStyle.Render("Actions") + "\n\n")
 	for _, a := range actions {
 		b.WriteString(
 			actionKeyStyle.Render(fmt.Sprintf("%-8s", a.key)) +
@@ -929,7 +936,7 @@ func (m model) viewAction() string {
 	return modalBorderStyle.Width(36).Render(b.String())
 }
 
-// viewHelp — справка по всем клавишам.
+// viewHelp — help overlay with all keybindings.
 func (m model) viewHelp() string {
 	type section struct {
 		title string
@@ -937,44 +944,44 @@ func (m model) viewHelp() string {
 	}
 	sections := []section{
 		{
-			title: "Поиск",
+			title: "Search",
 			items: []struct{ key, desc string }{
-				{"Enter", "запустить поиск"},
-				{"↓", "перейти к результатам"},
-				{"Esc", "открыть меню действий"},
+				{"Enter", "start search"},
+				{"↓", "go to results"},
+				{"Esc", "open action menu"},
 			},
 		},
 		{
-			title: "Результаты",
+			title: "Results",
 			items: []struct{ key, desc string }{
-				{"↑  ↓  j  k", "навигация"},
-				{"Enter  p  Space", "воспроизвести"},
-				{"Tab", "открыть как плейлист"},
-				{"/", "новый поиск"},
-				{"s", "настройки"},
-				{"Esc", "меню действий"},
+				{"↑  ↓  j  k", "navigate"},
+				{"Enter  p  Space", "play"},
+				{"Tab", "open as playlist"},
+				{"/", "new search"},
+				{"s", "settings"},
+				{"Esc", "action menu"},
 			},
 		},
 		{
-			title: "Плейлист",
+			title: "Playlist",
 			items: []struct{ key, desc string }{
-				{"↑  ↓  j  k", "навигация"},
-				{"Enter  p", "воспроизвести"},
-				{"P", "воспроизвести всё с текущего"},
-				{"Esc  q", "назад"},
+				{"↑  ↓  j  k", "navigate"},
+				{"Enter  p", "play"},
+				{"P", "play all from current"},
+				{"Esc  q", "back"},
 			},
 		},
 		{
-			title: "Общие",
+			title: "General",
 			items: []struct{ key, desc string }{
-				{"?  h", "эта справка"},
-				{"Ctrl+C", "выход"},
+				{"?  h", "this help"},
+				{"Ctrl+C", "quit"},
 			},
 		},
 	}
 
 	var b strings.Builder
-	b.WriteString(titleStyle.Render("Справка по клавишам") + "\n\n")
+	b.WriteString(titleStyle.Render("Keybindings") + "\n\n")
 	for _, sec := range sections {
 		b.WriteString(infoStyle.Render(sec.title) + "\n")
 		for _, item := range sec.items {
@@ -985,14 +992,14 @@ func (m model) viewHelp() string {
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString(dimStyle.Render("Esc / q / ? — закрыть"))
+	b.WriteString(dimStyle.Render("Esc / q / ? — close"))
 	return modalBorderStyle.Width(52).Render(b.String())
 }
 
 func (m model) viewPlaylist() string {
 	var b strings.Builder
-	b.WriteString(titleStyle.Render("Плейлист: "+m.playlistName) + " " +
-		dimStyle.Render(fmt.Sprintf("%d видео", len(m.playlist))) + "\n\n")
+	b.WriteString(titleStyle.Render("Playlist: "+m.playlistName) + " " +
+		dimStyle.Render(fmt.Sprintf("%d videos", len(m.playlist))) + "\n\n")
 
 	listW := m.width * 2 / 3
 	prevW := m.width - listW - 3
@@ -1018,23 +1025,23 @@ func (m model) viewPlaylist() string {
 		prev = m.renderPreview(m.playlist[m.playlistIdx], prevW)
 	}
 	b.WriteString(lipgloss.JoinHorizontal(lipgloss.Top, list, " ", prev))
-	b.WriteString("\n" + dimStyle.Render(" Enter/p воспроизвести  ·  P воспроизвести всё  ·  Esc назад"))
+	b.WriteString("\n" + dimStyle.Render(" Enter/p play  ·  P play all  ·  Esc back"))
 	return b.String()
 }
 
 func (m model) viewSettings() string {
 	var b strings.Builder
-	b.WriteString(titleStyle.Render("Настройки") + "\n\n")
+	b.WriteString(titleStyle.Render("Settings") + "\n\n")
 	for i, s := range m.settings {
 		line := fmt.Sprintf("%-20s %s", s.name, infoStyle.Render(s.value))
 		if i == m.settingsCursor {
 			b.WriteString(selectedStyle.Width(m.width - 4).Render("> " + line))
 		} else {
-			b.WriteString(normalStyle.Width(m.width - 4).Render(" "+line))
+			b.WriteString(normalStyle.Width(m.width - 4).Render(" " + line))
 		}
 		b.WriteByte('\n')
 	}
-	b.WriteString("\n" + dimStyle.Render(" ↑/↓ выбор  ·  Enter/Space переключить  ·  Esc назад"))
+	b.WriteString("\n" + dimStyle.Render(" ↑/↓ select  ·  Enter/Space toggle  ·  Esc back"))
 	return b.String()
 }
 
@@ -1056,62 +1063,73 @@ func (m model) renderList(results []search.Result, cursor, width int) string {
 			lines = append(lines, normalStyle.Width(width).Render(marker+label))
 		}
 	}
-	// Индикатор подгрузки в конце списка
+	// Loading indicator at end of list
 	if m.loadingMore {
-		lines = append(lines, dimStyle.Render(" "+m.spinner.View()+" загружаем ещё..."))
+		lines = append(lines, dimStyle.Render(" "+m.spinner.View()+" loading more..."))
 	} else if m.noMoreResults && cursor == len(results)-1 {
-		lines = append(lines, dimStyle.Render(" ✓ больше результатов нет"))
+		lines = append(lines, dimStyle.Render(" ✓ no more results"))
 	}
 	return borderStyle.Width(width).Render(strings.Join(lines, "\n"))
 }
 
 func (m model) renderPreview(r search.Result, width int) string {
-	var parts []string
+	var b strings.Builder
+
+	// Thumbnail image — already contains \n between lines, don't join with extra \n
 	if art, ok := m.thumbCache[r.ID]; ok {
-		if art != "" {
-			parts = append(parts, art)
+		if strings.HasPrefix(art, "ERR:") {
+			b.WriteString(wordWrap(errorStyle.Render("⚠ "+art[4:]), width-2))
+		} else if art != "" {
+			b.WriteString(art)
 		} else {
-			parts = append(parts, dimStyle.Render("[превью недоступно]"))
+			b.WriteString(dimStyle.Render("[preview unavailable]"))
 		}
 	} else {
-		parts = append(parts, dimStyle.Render("[загрузка превью…]"))
+		b.WriteString(dimStyle.Render("[loading preview…]"))
 	}
-	parts = append(parts, titleStyle.Width(width).Render(truncateRunes(r.Title, width-2)))
+
+	// Text — separate lines
+	b.WriteString("\n")
+	b.WriteString(titleStyle.Width(width - 2).Render(truncateRunes(r.Title, width-3)))
 	if r.Channel != "" {
-		parts = append(parts, infoStyle.Render(" "+r.Channel))
+		b.WriteString("\n" + infoStyle.Render(" "+r.Channel))
 	}
+	var meta []string
 	if r.ViewCount > 0 {
-		parts = append(parts, dimStyle.Render(" "+r.ViewCountStr()))
+		meta = append(meta, r.ViewCountStr())
 	}
 	if r.Duration > 0 {
-		parts = append(parts, dimStyle.Render(" "+r.DurationStr()))
+		meta = append(meta, r.DurationStr())
+	}
+	if len(meta) > 0 {
+		b.WriteString("\n" + dimStyle.Render(" "+strings.Join(meta, "  ·  ")))
 	}
 	if r.Description != "" {
-		desc := truncateRunes(r.Description, width*4)
-		parts = append(parts, "\n"+dimStyle.Render(wordWrap(desc, width-2)))
+		desc := truncateRunes(r.Description, (width-2)*3)
+		b.WriteString("\n" + dimStyle.Render(wordWrap(desc, width-3)))
 	}
-	parts = append(parts, "\n"+dimStyle.Render("Enter воспроизвести  ·  Tab плейлист"))
-	return borderStyle.Width(width).Render(strings.Join(parts, "\n"))
+	b.WriteString("\n" + dimStyle.Render("Enter play  ·  Tab playlist"))
+
+	return borderStyle.Width(width).Render(b.String())
 }
 
-// overlayCenter рисует overlay поверх base по центру (простое наложение через Place).
 func overlayCenter(base, overlay string, w, h int) string {
-	// lipgloss.Place помещает overlay по центру поверх пустого фона.
-	// Для реального оверлея нужна отдельная библиотека, но для нашего TUI
-	// достаточно просто показать оверлей — base будет видна как "размытый" фон.
+	// lipgloss.Place positions overlay at center over empty background.
+	// For real overlay we'd need a separate library, but for our TUI
+	// it's enough to just show overlay — base will be visible as "blurred" background.
 	_ = base
 	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, overlay)
 }
 
 // ── Playlist runner ───────────────────────────────────────────────────────────
 
-// playlistRunner запускает mpv напрямую с несколькими URL.
-// mpv имеет встроенную поддержку yt-dlp (ytdl backend) и сам резолвит
-// YouTube-ссылки — никакого shell-скрипта, никакого экранирования.
+// playlistRunner launches mpv directly with multiple URLs.
+// mpv has built-in yt-dlp support (ytdl backend) and resolves
+// YouTube links itself — no shell script, no escaping needed.
 func playlistRunner(playlist []search.Result, startIdx int, cfg *config.Config) *exec.Cmd {
 	args := []string{
 		"--really-quiet",
-		"--ytdl", // явно включаем yt-dlp backend (обычно включён по умолчанию)
+		"--ytdl", // explicitly enable yt-dlp backend (usually enabled by default)
 	}
 
 	if cfg.AudioOnly {
@@ -1120,22 +1138,22 @@ func playlistRunner(playlist []search.Result, startIdx int, cfg *config.Config) 
 		args = append(args, "--vo=tct")
 	}
 
-	// Формат через ytdl-format
+	// Format via ytdl-format
 	format := "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
 	if cfg.AudioOnly {
 		format = "bestaudio[ext=m4a]/bestaudio/best"
 	}
 	args = append(args, "--ytdl-format="+format)
 
-	// Cookies из браузера
+	// Cookies from browser
 	if cfg.Browser != "" {
 		args = append(args, "--ytdl-raw-options-append=cookies-from-browser="+cfg.Browser)
 	}
 
-	// Пользовательские аргументы
+	// Custom arguments
 	args = append(args, cfg.MPVArgs...)
 
-	// URL начиная с выбранного видео
+	// URLs starting from selected video
 	for i := startIdx; i < len(playlist); i++ {
 		args = append(args, playlist[i].URL)
 	}

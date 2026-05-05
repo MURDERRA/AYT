@@ -10,20 +10,20 @@ import (
 	"strings"
 )
 
-// Result — одно видео из поиска или плейлиста.
+// Result — a single video from search or playlist.
 type Result struct {
 	ID           string
 	URL          string
 	Title        string
 	Channel      string
-	Duration     int // секунды; 0 = live
+	Duration     int // seconds; 0 = live
 	ViewCount    int64
 	LikeCount    int64
 	Description  string
 	ThumbnailURL string
 	IsLive       bool
 
-	// Resolved stream URLs — заполняются после вызова StreamURL
+	// Resolved stream URLs — populated after calling StreamURL
 	VideoStream string
 	AudioStream string
 }
@@ -44,17 +44,17 @@ func (r Result) DurationStr() string {
 func (r Result) ViewCountStr() string {
 	switch {
 	case r.ViewCount >= 1_000_000_000:
-		return fmt.Sprintf("%.1fB просм.", float64(r.ViewCount)/1_000_000_000)
+		return fmt.Sprintf("%.1fB views", float64(r.ViewCount)/1_000_000_000)
 	case r.ViewCount >= 1_000_000:
-		return fmt.Sprintf("%.1fM просм.", float64(r.ViewCount)/1_000_000)
+		return fmt.Sprintf("%.1fM views", float64(r.ViewCount)/1_000_000)
 	case r.ViewCount >= 1_000:
-		return fmt.Sprintf("%.1fK просм.", float64(r.ViewCount)/1_000)
+		return fmt.Sprintf("%.1fK views", float64(r.ViewCount)/1_000)
 	default:
-		return fmt.Sprintf("%d просм.", r.ViewCount)
+		return fmt.Sprintf("%d views", r.ViewCount)
 	}
 }
 
-// Search выполняет поиск или разбирает URL (видео / плейлист).
+// Search performs a search or parses a URL (video / playlist).
 func Search(ctx context.Context, query string, maxResults int, cookiesFile string, browser string) ([]Result, error) {
 	args := []string{
 		"--flat-playlist",
@@ -81,8 +81,8 @@ func Search(ctx context.Context, query string, maxResults int, cookiesFile strin
 	return runYtdlp(ctx, args)
 }
 
-// StreamURL разрешает прямой URL потока для воспроизведения через mpv.
-// Возвращает видео URL и опционально аудио URL (для DASH-форматов).
+// StreamURL resolves direct stream URL for playback via mpv.
+// Returns video URL and optionally audio URL (for DASH formats).
 func StreamURL(ctx context.Context, videoURL string, audioOnly bool, cookiesFile string, browser string) (string, string, error) {
 	format := "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
 	if audioOnly {
@@ -159,13 +159,19 @@ func runYtdlp(ctx context.Context, args []string) ([]Result, error) {
 			continue
 		}
 
+		thumb := e.Thumbnail
+		if thumb == "" {
+			// --flat-playlist doesn't return thumbnail, building from ID.
+			// YouTube always returns hqdefault.jpg at this URL.
+			thumb = "https://i.ytimg.com/vi/" + e.ID + "/hqdefault.jpg"
+		}
 		r := Result{
 			ID:           e.ID,
 			URL:          "https://www.youtube.com/watch?v=" + e.ID,
 			Title:        e.Title,
 			Channel:      e.Channel,
 			Description:  e.Description,
-			ThumbnailURL: e.Thumbnail,
+			ThumbnailURL: thumb,
 		}
 		r.Duration = anyToInt(e.Duration)
 		r.ViewCount = int64(anyToInt(e.ViewCount))

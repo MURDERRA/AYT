@@ -21,16 +21,14 @@ import (
 	"AYT/m/internal/sixel"
 )
 
-// Protocol для отрисовки превью.
 type Protocol int
 
 const (
 	ProtocolAuto  Protocol = iota
-	ProtocolSixel                 // нативный Go, без внешних зависимостей
-	ProtocolChafa                 // chafa symbols — надёжный fallback
+	ProtocolSixel          // native Go, no external processes
+	ProtocolChafa          // chafa — external process
 )
 
-// Renderer конвертирует URL миниатюры в терминальное представление.
 type Renderer struct {
 	cacheDir string
 	protocol Protocol
@@ -59,7 +57,6 @@ func detectProtocol() Protocol {
 }
 
 func isSixelTerminal() bool {
-	// Терминалы с поддержкой Sixel
 	sixelTerms := []string{"foot", "mlterm", "wezterm", "yaft", "contour"}
 	term := strings.ToLower(os.Getenv("TERM"))
 	termProgram := strings.ToLower(os.Getenv("TERM_PROGRAM"))
@@ -71,30 +68,47 @@ func isSixelTerminal() bool {
 	return false
 }
 
-// Render скачивает миниатюру и возвращает строку для View().
-// Вызывается только из фоновой горутины (tea.Cmd), НЕ из View() напрямую.
+// Render downloads thumbnail and returns (art, err).
+// art="" + err!=nil → error, show err.Error() in UI.
+// Called ONLY from background goroutine (tea.Cmd).
 func (r *Renderer) Render(thumbnailURL string, widthCols, heightRows int) (string, error) {
 	if thumbnailURL == "" {
-		return "", nil
+		return "", fmt.Errorf("no thumbnail URL")
 	}
+
 	localPath, err := r.download(thumbnailURL)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("download: %w", err)
 	}
+
 	switch r.protocol {
 	case ProtocolSixel:
-		out, err := r.renderSixel(localPath, widthCols, heightRows)
+		art, err := r.renderSixel(localPath, widthCols, heightRows)
 		if err == nil {
-			return out, nil
+			return art, nil
 		}
-		// fallback: chafa
-		return r.renderChafa(localPath, widthCols, heightRows)
-	default:
-		return r.renderChafa(localPath, widthCols, heightRows)
+		// fallback → chafa
+		art, err2 := r.renderChafa(localPath, widthCols, heightRows)
+		if err2 == nil {
+			return art, nil
+		}
+		return "", fmt.Errorf("sixel: %v; chafa: %v", err, err2)
+
+	default: // ProtocolChafa
+		art, err := r.renderChafa(localPath, widthCols, heightRows)
+		if err != nil {
+			// last resort: try sixel
+			art2, err2 := r.renderSixel(localPath, widthCols, heightRows)
+			if err2 == nil {
+				return art2, nil
+			}
+			return "", fmt.Errorf("chafa: %v", err)
+		}
+		return art, nil
 	}
 }
 
-// renderSixel — нативный Go, никакого exec.
+// renderSixel — native Go, no exec.Command.
 func (r *Renderer) renderSixel(path string, widthCols, heightRows int) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -107,7 +121,6 @@ func (r *Renderer) renderSixel(path string, widthCols, heightRows int) (string, 
 		return "", fmt.Errorf("decode: %w", err)
 	}
 
-	// ~8px на колонку, ~16px на строку
 	pxW := widthCols * 8
 	pxH := heightRows * 16
 	scaled := scaleImage(src, pxW, pxH)
@@ -117,22 +130,77 @@ func (r *Renderer) renderSixel(path string, widthCols, heightRows int) (string, 
 	if err := sixel.WriteImage(&buf, palImg); err != nil {
 		return "", fmt.Errorf("sixel encode: %w", err)
 	}
+	if buf.Len() == 0 {
+		return "", fmt.Errorf("sixel: empty output")
+	}
 	return buf.String(), nil
 }
 
-// renderChafa — внешний процесс, только из фоновой горутины.
+// renderChafa — runs chafa.
+// Important: set TERM=xterm-256color to prevent chafa from trying to use
+// kitty/sixel protocols (which move cursor unpredictably in TUI).
+// Use half-block characters (▀▄) — look better than pure symbols,
+// have predictable sizes, and work in any 256-color terminal.
 func (r *Renderer) renderChafa(path string, widthCols, heightRows int) (string, error) {
-	cmd := exec.Command("chafa",
+	chafaBin := findBinary("chafa")
+	if chafaBin == "" {
+		return "", fmt.Errorf("chafa not found in PATH")
+	}
+
+	cmd := exec.Command(chafaBin,
 		fmt.Sprintf("--size=%dx%d", widthCols, heightRows),
-		"--format=symbols",
+		"--format=symbols", // ANSI mode — uses spaces with background color, preserves TUI structure
+		"--symbols=all",
 		"--colors=full",
 		path,
 	)
+	// Fix environment: prevent auto-detection of kitty/sixel
+	cmd.Env = append(os.Environ(),
+		"TERM=xterm-256color",
+		"COLORTERM=truecolor",
+	)
 	out, err := cmd.Output()
 	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			return "", fmt.Errorf("chafa exit %d: %s", ee.ExitCode(), strings.TrimSpace(string(ee.Stderr)))
+		}
 		return "", fmt.Errorf("chafa: %w", err)
 	}
-	return string(out), nil
+	if len(out) == 0 {
+		return "", fmt.Errorf("chafa: empty output")
+	}
+
+	// Trim trailing newline — otherwise lipgloss will add an extra empty line
+	// when strings.Join(parts, "\n") is called in renderPreview.
+	result := strings.TrimRight(string(out), "\n\r")
+
+	// Ensure the number of lines equals heightRows.
+	// If chafa returned more — trim; if less — that's OK.
+	lines := strings.Split(result, "\n")
+	if len(lines) > heightRows {
+		lines = lines[:heightRows]
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+// findBinary searches for a binary in standard locations.
+func findBinary(name string) string {
+	// First try PATH
+	if p, err := exec.LookPath(name); err == nil {
+		return p
+	}
+	// Explicit paths in case PATH is trimmed
+	candidates := []string{
+		"/usr/bin/" + name,
+		"/usr/local/bin/" + name,
+		"/bin/" + name,
+	}
+	for _, p := range candidates {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
 }
 
 func (r *Renderer) download(url string) (string, error) {
@@ -141,25 +209,51 @@ func (r *Renderer) download(url string) (string, error) {
 	}
 	name := sanitizeURL(url) + ".jpg"
 	path := filepath.Join(r.cacheDir, name)
-	if _, err := os.Stat(path); err == nil {
+
+	// Check cache: file must be non-empty
+	if fi, err := os.Stat(path); err == nil && fi.Size() > 0 {
 		return path, nil
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(url)
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
-		return "", fmt.Errorf("download: %w", err)
+		return "", err
+	}
+	// YouTube returns 403 without User-Agent
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; AYT/1.0)")
+	req.Header.Set("Accept", "image/jpeg,image/*,*/*")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("http get: %w", err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("http %d for %s", resp.StatusCode, url)
+	}
+
 	f, err := os.Create(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	_, err = io.Copy(f, resp.Body)
-	return path, err
+
+	n, err := io.Copy(f, resp.Body)
+	if err != nil {
+		os.Remove(path)
+		return "", fmt.Errorf("write: %w", err)
+	}
+	if n == 0 {
+		os.Remove(path)
+		return "", fmt.Errorf("empty response")
+	}
+	return path, nil
 }
 
-// scaleImage — билинейный ресайз без x/image, только stdlib math.
+// ── Image processing ──────────────────────────────────────────────────────────
+
 func scaleImage(src image.Image, pxW, pxH int) image.Image {
 	srcB := src.Bounds()
 	srcW, srcH := srcB.Dx(), srcB.Dy()
@@ -223,8 +317,8 @@ func rgbaAt(src image.Image, b image.Rectangle, x, y int) [4]uint8 {
 	if y >= b.Max.Y {
 		y = b.Max.Y - 1
 	}
-	r, g, bl, a := src.At(x, y).RGBA()
-	return [4]uint8{uint8(r >> 8), uint8(g >> 8), uint8(bl >> 8), uint8(a >> 8)}
+	rr, gg, bb, aa := src.At(x, y).RGBA()
+	return [4]uint8{uint8(rr >> 8), uint8(gg >> 8), uint8(bb >> 8), uint8(aa >> 8)}
 }
 
 func bilerp(c00, c10, c01, c11 uint8, fx, fy float64) uint8 {
@@ -240,7 +334,6 @@ func bilerp(c00, c10, c01, c11 uint8, fx, fy float64) uint8 {
 	return uint8(v)
 }
 
-// toPaletted конвертирует image.Image в *image.Paletted через Floyd-Steinberg дизеринг.
 func toPaletted(src image.Image, maxColors int) *image.Paletted {
 	bounds := src.Bounds()
 	palette := buildPalette(src, maxColors)

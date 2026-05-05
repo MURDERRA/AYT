@@ -6,7 +6,7 @@ INSTALL  := $(HOME)/.local/bin
 
 all: build
 
-# Запускать после клонирования — скачивает зависимости и генерирует go.sum
+# Run after cloning — downloads dependencies and generates go.sum
 deps:
 	go mod download
 	go mod tidy
