@@ -18,15 +18,15 @@ import (
 	"strings"
 	"time"
 
-	"AYT/m/internal/sixel"
+	"ytc/internal/sixel"
 )
 
 type Protocol int
 
 const (
 	ProtocolAuto  Protocol = iota
-	ProtocolSixel          // native Go, no external processes
-	ProtocolChafa          // chafa — external process
+	ProtocolSixel           // нативный Go, без внешних процессов
+	ProtocolChafa           // chafa — внешний процесс
 )
 
 type Renderer struct {
@@ -68,9 +68,9 @@ func isSixelTerminal() bool {
 	return false
 }
 
-// Render downloads thumbnail and returns (art, err).
-// art="" + err!=nil → error, show err.Error() in UI.
-// Called ONLY from background goroutine (tea.Cmd).
+// Render скачивает миниатюру и возвращает (art, err).
+// art="" + err!=nil → ошибка, показываем err.Error() в UI.
+// Вызывается ТОЛЬКО из фоновой горутины (tea.Cmd).
 func (r *Renderer) Render(thumbnailURL string, widthCols, heightRows int) (string, error) {
 	if thumbnailURL == "" {
 		return "", fmt.Errorf("no thumbnail URL")
@@ -97,7 +97,7 @@ func (r *Renderer) Render(thumbnailURL string, widthCols, heightRows int) (strin
 	default: // ProtocolChafa
 		art, err := r.renderChafa(localPath, widthCols, heightRows)
 		if err != nil {
-			// last resort: try sixel
+			// last resort: попробуем sixel
 			art2, err2 := r.renderSixel(localPath, widthCols, heightRows)
 			if err2 == nil {
 				return art2, nil
@@ -108,7 +108,7 @@ func (r *Renderer) Render(thumbnailURL string, widthCols, heightRows int) (strin
 	}
 }
 
-// renderSixel — native Go, no exec.Command.
+// renderSixel — нативный Go, никакого exec.Command.
 func (r *Renderer) renderSixel(path string, widthCols, heightRows int) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -136,11 +136,11 @@ func (r *Renderer) renderSixel(path string, widthCols, heightRows int) (string, 
 	return buf.String(), nil
 }
 
-// renderChafa — runs chafa.
-// Important: set TERM=xterm-256color to prevent chafa from trying to use
-// kitty/sixel protocols (which move cursor unpredictably in TUI).
-// Use half-block characters (▀▄) — look better than pure symbols,
-// have predictable sizes, and work in any 256-color terminal.
+// renderChafa — запускает chafa.
+// Важно: задаём TERM=xterm-256color чтобы chafa не пытался использовать
+// kitty/sixel протоколы (которые сдвигают курсор непредсказуемо в TUI).
+// Используем half-block символы (▀▄) — выглядят лучше чем pure symbols,
+// имеют предсказуемые размеры, и работают в любом 256-цветном терминале.
 func (r *Renderer) renderChafa(path string, widthCols, heightRows int) (string, error) {
 	chafaBin := findBinary("chafa")
 	if chafaBin == "" {
@@ -149,12 +149,14 @@ func (r *Renderer) renderChafa(path string, widthCols, heightRows int) (string, 
 
 	cmd := exec.Command(chafaBin,
 		fmt.Sprintf("--size=%dx%d", widthCols, heightRows),
-		"--format=symbols", // ANSI mode — uses spaces with background color, preserves TUI structure
-		"--symbols=all",
+		"--format=symbols",    // символьный режим — размеры предсказуемы для TUI
+		"--symbols=half+border+ascii", // half-block (▀▄) + border chars = лучшее качество
 		"--colors=full",
+		"--stretch",           // точно вписываем в заданный размер
+		"--no-config",
 		path,
 	)
-	// Fix environment: prevent auto-detection of kitty/sixel
+	// Фиксируем окружение: не допускаем автодетекции kitty/sixel
 	cmd.Env = append(os.Environ(),
 		"TERM=xterm-256color",
 		"COLORTERM=truecolor",
@@ -170,12 +172,12 @@ func (r *Renderer) renderChafa(path string, widthCols, heightRows int) (string, 
 		return "", fmt.Errorf("chafa: empty output")
 	}
 
-	// Trim trailing newline — otherwise lipgloss will add an extra empty line
-	// when strings.Join(parts, "\n") is called in renderPreview.
+	// Обрезаем trailing newline — иначе lipgloss добавит лишнюю пустую строку
+	// при strings.Join(parts, "\n") в renderPreview.
 	result := strings.TrimRight(string(out), "\n\r")
 
-	// Ensure the number of lines equals heightRows.
-	// If chafa returned more — trim; if less — that's OK.
+	// Гарантируем что количество строк == heightRows.
+	// Если chafa вернул больше — обрезаем; меньше — нормально.
 	lines := strings.Split(result, "\n")
 	if len(lines) > heightRows {
 		lines = lines[:heightRows]
@@ -183,13 +185,13 @@ func (r *Renderer) renderChafa(path string, widthCols, heightRows int) (string, 
 	return strings.Join(lines, "\n"), nil
 }
 
-// findBinary searches for a binary in standard locations.
+// findBinary ищет бинарник в стандартных местах.
 func findBinary(name string) string {
-	// First try PATH
+	// Сначала через PATH
 	if p, err := exec.LookPath(name); err == nil {
 		return p
 	}
-	// Explicit paths in case PATH is trimmed
+	// Явные пути на случай если PATH урезан
 	candidates := []string{
 		"/usr/bin/" + name,
 		"/usr/local/bin/" + name,
@@ -210,7 +212,7 @@ func (r *Renderer) download(url string) (string, error) {
 	name := sanitizeURL(url) + ".jpg"
 	path := filepath.Join(r.cacheDir, name)
 
-	// Check cache: file must be non-empty
+	// Проверяем кеш: файл должен быть непустым
 	if fi, err := os.Stat(path); err == nil && fi.Size() > 0 {
 		return path, nil
 	}
@@ -220,7 +222,7 @@ func (r *Renderer) download(url string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// YouTube returns 403 without User-Agent
+	// YouTube отдаёт 403 без User-Agent
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; AYT/1.0)")
 	req.Header.Set("Accept", "image/jpeg,image/*,*/*")
 

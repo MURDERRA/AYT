@@ -1,4 +1,4 @@
-module AYT/m
+module ytc
 
 go 1.26.2
 

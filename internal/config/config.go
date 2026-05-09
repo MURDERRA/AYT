@@ -8,16 +8,34 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Quality — пресеты качества видео.
+type Quality struct {
+	Label  string // отображается в UI: "1080p HD", "720p", etc.
+	Format string // yt-dlp format string
+}
+
+// Qualities — список доступных пресетов.
+var Qualities = []Quality{
+	{"Авто (лучшее)",  "bestvideo+bestaudio/best"},
+	{"4K  (2160p)",    "bestvideo[height<=2160]+bestaudio/best"},
+	{"2K  (1440p)",    "bestvideo[height<=1440]+bestaudio/best"},
+	{"HD  (1080p)",    "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best"},
+	{"HD  (720p)",     "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best"},
+	{"SD  (480p)",     "bestvideo[height<=480]+bestaudio/best"},
+	{"SD  (360p)",     "bestvideo[height<=360]+bestaudio/best"},
+	{"Только аудио",   "bestaudio[ext=m4a]/bestaudio/best"},
+}
+
 type Config struct {
 	Browser       string   `yaml:"browser"`
 	Player        string   `yaml:"player"`
 	AudioOnly     bool     `yaml:"audio_only"`
 	KittyGraphics bool     `yaml:"kitty_graphics"`
-	SixelGraphics bool     `yaml:"sixel_graphics"`
 	WindowMode    bool     `yaml:"window_mode"`
 	CookiesDir    string   `yaml:"cookies_dir"`
 	MaxResults    int      `yaml:"max_results"`
 	MPVArgs       []string `yaml:"mpv_args"`
+	QualityIdx    int      `yaml:"quality_idx"` // индекс в Qualities
 }
 
 func Default() *Config {
@@ -26,11 +44,21 @@ func Default() *Config {
 		Player:        "mpv",
 		AudioOnly:     false,
 		KittyGraphics: false,
-		SixelGraphics: true,
 		WindowMode:    true,
-		MaxResults:    20,
+		MaxResults:    50,
 		MPVArgs:       []string{},
+		QualityIdx:    0, // Авто по умолчанию
 	}
+}
+
+func (c *Config) CurrentQuality() Quality {
+	if c.QualityIdx < 0 || c.QualityIdx >= len(Qualities) {
+		return Qualities[0]
+	}
+	if c.AudioOnly {
+		return Qualities[len(Qualities)-1]
+	}
+	return Qualities[c.QualityIdx]
 }
 
 func Load() (*Config, error) {
@@ -39,7 +67,7 @@ func Load() (*Config, error) {
 	if err != nil {
 		return cfg, nil
 	}
-	path := filepath.Join(dir, "ayt", "config.yaml")
+	path := filepath.Join(dir, "ytc", "config.yaml")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -52,7 +80,7 @@ func Load() (*Config, error) {
 	}
 	if cfg.CookiesDir == "" {
 		cacheDir, _ := os.UserCacheDir()
-		cfg.CookiesDir = filepath.Join(cacheDir, "ayt", "cookies")
+		cfg.CookiesDir = filepath.Join(cacheDir, "ytc", "cookies")
 	}
 	return cfg, nil
 }
@@ -62,7 +90,7 @@ func Save(cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	cfgDir := filepath.Join(dir, "ayt")
+	cfgDir := filepath.Join(dir, "ytc")
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
 		return err
 	}

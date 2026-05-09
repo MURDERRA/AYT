@@ -1,4 +1,4 @@
-BINARY   := ayt
+BINARY   := ytc
 BUILD    := ./build
 INSTALL  := $(HOME)/.local/bin
 
@@ -6,7 +6,7 @@ INSTALL  := $(HOME)/.local/bin
 
 all: build
 
-# Run after cloning — downloads dependencies and generates go.sum
+# Запускать после клонирования — скачивает зависимости и генерирует go.sum
 deps:
 	go mod download
 	go mod tidy

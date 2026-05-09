@@ -10,20 +10,20 @@ import (
 	"strings"
 )
 
-// Result — a single video from search or playlist.
+// Result — одно видео из поиска или плейлиста.
 type Result struct {
 	ID           string
 	URL          string
 	Title        string
 	Channel      string
-	Duration     int // seconds; 0 = live
+	Duration     int // секунды; 0 = live
 	ViewCount    int64
 	LikeCount    int64
 	Description  string
 	ThumbnailURL string
 	IsLive       bool
 
-	// Resolved stream URLs — populated after calling StreamURL
+	// Resolved stream URLs — заполняются после вызова StreamURL
 	VideoStream string
 	AudioStream string
 }
@@ -44,17 +44,17 @@ func (r Result) DurationStr() string {
 func (r Result) ViewCountStr() string {
 	switch {
 	case r.ViewCount >= 1_000_000_000:
-		return fmt.Sprintf("%.1fB views", float64(r.ViewCount)/1_000_000_000)
+		return fmt.Sprintf("%.1fB просм.", float64(r.ViewCount)/1_000_000_000)
 	case r.ViewCount >= 1_000_000:
-		return fmt.Sprintf("%.1fM views", float64(r.ViewCount)/1_000_000)
+		return fmt.Sprintf("%.1fM просм.", float64(r.ViewCount)/1_000_000)
 	case r.ViewCount >= 1_000:
-		return fmt.Sprintf("%.1fK views", float64(r.ViewCount)/1_000)
+		return fmt.Sprintf("%.1fK просм.", float64(r.ViewCount)/1_000)
 	default:
-		return fmt.Sprintf("%d views", r.ViewCount)
+		return fmt.Sprintf("%d просм.", r.ViewCount)
 	}
 }
 
-// Search performs a search or parses a URL (video / playlist).
+// Search выполняет поиск или разбирает URL (видео / плейлист).
 func Search(ctx context.Context, query string, maxResults int, cookiesFile string, browser string) ([]Result, error) {
 	args := []string{
 		"--flat-playlist",
@@ -81,8 +81,30 @@ func Search(ctx context.Context, query string, maxResults int, cookiesFile strin
 	return runYtdlp(ctx, args)
 }
 
-// StreamURL resolves direct stream URL for playback via mpv.
-// Returns video URL and optionally audio URL (for DASH formats).
+// SearchRaw fetches a direct URL (playlist, feed, channel) without ytsearch prefix.
+// Used for history, watch later, user playlists and subscriptions.
+func SearchRaw(ctx context.Context, url string, maxResults int, cookiesFile string, browser string) ([]Result, error) {
+	args := []string{
+		"--flat-playlist",
+		"--print", "%(.{id,title,channel,duration,view_count,like_count,description,thumbnail,is_live,webpage_url})j",
+		"--no-warnings",
+		"--quiet",
+	}
+	if maxResults > 0 {
+		args = append(args, "--playlist-end", fmt.Sprintf("%d", maxResults))
+	}
+	if cookiesFile != "" {
+		args = append(args, "--cookies", cookiesFile)
+	}
+	if browser != "" {
+		args = append(args, "--cookies-from-browser", browser)
+	}
+	args = append(args, url)
+	return runYtdlp(ctx, args)
+}
+
+// StreamURL разрешает прямой URL потока для воспроизведения через mpv.
+// Возвращает видео URL и опционально аудио URL (для DASH-форматов).
 func StreamURL(ctx context.Context, videoURL string, audioOnly bool, cookiesFile string, browser string) (string, string, error) {
 	format := "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
 	if audioOnly {
@@ -130,6 +152,7 @@ type ytdlpEntry struct {
 	Description string      `json:"description"`
 	Thumbnail   string      `json:"thumbnail"`
 	IsLive      interface{} `json:"is_live"`
+	WebpageURL  string      `json:"webpage_url"` // URL страницы (плейлист, канал, видео)
 }
 
 func runYtdlp(ctx context.Context, args []string) ([]Result, error) {
@@ -160,14 +183,21 @@ func runYtdlp(ctx context.Context, args []string) ([]Result, error) {
 		}
 
 		thumb := e.Thumbnail
-		if thumb == "" {
-			// --flat-playlist doesn't return thumbnail, building from ID.
-			// YouTube always returns hqdefault.jpg at this URL.
-			thumb = "https://i.ytimg.com/vi/" + e.ID + "/hqdefault.jpg"
+		// Используем webpage_url если есть (плейлисты, каналы).
+		// Для обычных видео из поиска строим URL по ID.
+		url := e.WebpageURL
+		if url == "" {
+			url = "https://www.youtube.com/watch?v=" + e.ID
+		}
+		// Thumbnail: для видео строим по ID; для каналов/плейлистов оставляем как есть
+		if thumb == "" || (!strings.HasPrefix(e.ID, "PL") && !strings.HasPrefix(e.ID, "UC") && !strings.HasPrefix(e.ID, "@")) {
+			if thumb == "" {
+				thumb = "https://i.ytimg.com/vi/" + e.ID + "/hqdefault.jpg"
+			}
 		}
 		r := Result{
 			ID:           e.ID,
-			URL:          "https://www.youtube.com/watch?v=" + e.ID,
+			URL:          url,
 			Title:        e.Title,
 			Channel:      e.Channel,
 			Description:  e.Description,
