@@ -147,45 +147,45 @@ func (r *Renderer) renderChafa(path string, widthCols, heightRows int) (string, 
 		return "", fmt.Errorf("chafa not found in PATH")
 	}
 
-	cmd := exec.Command(chafaBin,
-		fmt.Sprintf("--size=%dx%d", widthCols, heightRows),
-		"--format=symbols",    // символьный режим — размеры предсказуемы для TUI
-		"--symbols=half+border+ascii", // half-block (▀▄) + border chars = лучшее качество
-		"--colors=full",
-		"--stretch",           // точно вписываем в заданный размер
-		"--no-config",
-		path,
-	)
-	// Фиксируем окружение: не допускаем автодетекции kitty/sixel
-	cmd.Env = append(os.Environ(),
-		"TERM=xterm-256color",
-		"COLORTERM=truecolor",
-	)
-	out, err := cmd.Output()
+	size := fmt.Sprintf("--size=%dx%d", widthCols, heightRows)
+
+	// Попытка 1: без --format, chafa сам определяет лучший режим для терминала
+	// (sixel, kitty, half-block — зависит от $TERM и возможностей терминала)
+	// out, err := runChafaCmd(chafaBin, path, size, "--colors=full", "--stretch")
+	// if err == nil && len(out) > 0 {
+	//mnt	return trimChafaOutput(out, heightRows), nil
+	// }
+
+	// Попытка 2: явный symbols+all — максимальное качество символов, работает везде
+	out, err := runChafaCmd(chafaBin, path, size,
+		"--format=symbols", "--symbols=all", "--colors=full", "--stretch")
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			return "", fmt.Errorf("chafa exit %d: %s", ee.ExitCode(), strings.TrimSpace(string(ee.Stderr)))
-		}
 		return "", fmt.Errorf("chafa: %w", err)
 	}
-	if len(out) == 0 {
-		return "", fmt.Errorf("chafa: empty output")
-	}
-
-	// Обрезаем trailing newline — иначе lipgloss добавит лишнюю пустую строку
-	// при strings.Join(parts, "\n") в renderPreview.
-	result := strings.TrimRight(string(out), "\n\r")
-
-	// Гарантируем что количество строк == heightRows.
-	// Если chafa вернул больше — обрезаем; меньше — нормально.
-	lines := strings.Split(result, "\n")
-	if len(lines) > heightRows {
-		lines = lines[:heightRows]
-	}
-	return strings.Join(lines, "\n"), nil
+	return trimChafaOutput(out, heightRows), nil
 }
 
-// findBinary ищет бинарник в стандартных местах.
+func runChafaCmd(bin, path string, args ...string) (string, error) {
+	cmd := exec.Command(bin, append(args, path)...)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	if len(out) == 0 {
+		return "", fmt.Errorf("empty output")
+	}
+	return string(out), nil
+}
+
+func trimChafaOutput(out string, maxRows int) string {
+	result := strings.TrimRight(out, "\n\r")
+	lines := strings.Split(result, "\n")
+	if len(lines) > maxRows {
+		lines = lines[:maxRows]
+	}
+	return strings.Join(lines, "\n")
+}
+
 func findBinary(name string) string {
 	// Сначала через PATH
 	if p, err := exec.LookPath(name); err == nil {

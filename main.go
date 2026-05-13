@@ -140,6 +140,7 @@ const (
 	modeQuality
 	modeSidebar
 	modeSidebarContent // фокус на контенте таба (список видео справа)
+	modePlayer         // воспроизведение через mpv overlay
 )
 
 type sidebarTab int
@@ -226,6 +227,8 @@ type model struct {
 	sidebar        sidebarState
 	qualityCursor  int
 	mpvClient      *mpvipc.Client
+	playerSt       playerOverlayState
+	mpvCmd         *exec.Cmd
 }
 
 const (
@@ -374,6 +377,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateSidebar(msg)
 		case modeSidebarContent:
 			return m.updateSidebarContent(msg)
+		case modePlayer:
+			return m.updatePlayer(msg)
 		}
 
 	case searchDoneMsg:
@@ -418,24 +423,38 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.mode = m.loadState.prevMode
 			m.loadState = nil
-			return m, tea.ExecProcess(player.NewMPVCmd(msg.video, m.cfg), func(err error) tea.Msg {
-				return playbackDoneMsg{err}
-			})
+			return m.startMPVOverlay(msg.video)
 		}
 
 	case playlistExecMsg:
-		args := player.PlaylistArgs(m.cfg, msg.quality, msg.urls)
-		return m, tea.ExecProcess(exec.Command("mpv", args...), func(err error) tea.Msg {
-			return playbackDoneMsg{err}
-		})
+		return m.startPlaylistOverlay(msg.urls, msg.quality)
 
 	case playbackDoneMsg:
-		if m.mpvClient != nil {
-			m.mpvClient.Close()
-			m.mpvClient = nil
-		}
+		// Legacy: не используется с overlay режимом, но оставляем для совместимости
 		if m.mode == modeSearch {
 			cmds = append(cmds, m.input.Focus())
+		}
+
+	case playerReadyMsg:
+		m.mpvClient = msg.client
+		return m, cmdPlayerTick(m.mpvClient, m.playerSt)
+
+	case playerTickMsg:
+		if msg.done {
+			// mpv завершился — закрываем клиент и возвращаемся в TUI
+			if m.mpvClient != nil {
+				m.mpvClient.Close()
+				m.mpvClient = nil
+			}
+			m.mpvCmd = nil
+			m.mode = m.prevMode
+			if m.mode == modeSearch {
+				cmds = append(cmds, m.input.Focus())
+			}
+		} else {
+			m.playerSt = msg.state
+			// следующий тик
+			cmds = append(cmds, cmdPlayerTick(m.mpvClient, m.playerSt))
 		}
 
 	case qualityChangedMsg:
@@ -1161,6 +1180,8 @@ func (m model) View() string {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.viewHelp())
 	case modeQuality:
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.viewQuality())
+	case modePlayer:
+		return m.viewPlayer()
 	}
 
 	if m.sidebar.visible {
