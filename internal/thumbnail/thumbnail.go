@@ -151,10 +151,10 @@ func (r *Renderer) renderChafa(path string, widthCols, heightRows int) (string, 
 
 	// Попытка 1: без --format, chafa сам определяет лучший режим для терминала
 	// (sixel, kitty, half-block — зависит от $TERM и возможностей терминала)
-	// out, err := runChafaCmd(chafaBin, path, size, "--colors=full", "--stretch")
-	// if err == nil && len(out) > 0 {
-	//mnt	return trimChafaOutput(out, heightRows), nil
-	// }
+	//sbinout, err := runChafaCmd(chafaBin, path, size, "--colors=full", "--stretch")
+	//if err == nil && len(out) > 0 {
+	//	return trimChafaOutput(out, heightRows), nil
+	//}
 
 	// Попытка 2: явный symbols+all — максимальное качество символов, работает везде
 	out, err := runChafaCmd(chafaBin, path, size,

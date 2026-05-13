@@ -447,10 +447,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.mpvClient = nil
 			}
 			m.mpvCmd = nil
-			m.mode = m.prevMode
-			if m.mode == modeSearch {
-				cmds = append(cmds, m.input.Focus())
-			}
+			// Используем goBack для корректного восстановления режима
+			nm, cmd := m.goBack()
+			m = nm.(model)
+			cmds = append(cmds, cmd)
 		} else {
 			m.playerSt = msg.state
 			// следующий тик
@@ -526,6 +526,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 // ── Mode handlers ─────────────────────────────────────────────────────────────
+
+// goBack возвращает в предыдущий режим с учётом состояния sidebar и поиска.
+// Решает проблему "застревания" когда prevMode=modeSidebar но sidebar закрыт.
+func (m model) goBack() (tea.Model, tea.Cmd) {
+	switch m.prevMode {
+	case modeSidebar, modeSidebarContent:
+		// Восстанавливаем sidebar — пользователь пришёл оттуда
+		m.sidebar.visible = true
+		m.mode = m.prevMode
+		return m, nil
+	case modeResults:
+		m.mode = modeResults
+		return m, nil
+	default: // modeSearch или что-то неожиданное
+		m.mode = modeSearch
+		return m, m.input.Focus()
+	}
+}
 
 func (m model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
@@ -655,11 +673,7 @@ func (m model) updatePlaylist(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 	switch msg.String() {
 	case "esc", "q":
-		m.mode = m.prevMode
-		if m.mode == modeSearch {
-			m.input.Focus()
-			return m, textinput.Blink
-		}
+		return m.goBack()
 	case "up", "k":
 		if m.playlistIdx > 0 {
 			m.playlistIdx--
@@ -828,12 +842,24 @@ func (m model) updateSidebar(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "esc", "m":
 		m.sidebar.visible = false
-		m.mode = m.prevMode
-		if m.mode == modeSearch {
-			m.input.Focus()
-			return m, textinput.Blink
+		// После закрытия sidebar — восстанавливаем нормальный режим
+		switch m.prevMode {
+		case modeSearch:
+			m.mode = modeSearch
+			return m, m.input.Focus()
+		case modeResults:
+			m.mode = modeResults
+			return m, nil
+		default:
+			// Если prevMode был сам sidebar или что-то нестандартное — идём в поиск
+			if len(m.results) > 0 {
+				m.mode = modeResults
+			} else {
+				m.mode = modeSearch
+				return m, m.input.Focus()
+			}
+			return m, nil
 		}
-		return m, nil
 	case "tab":
 		m.sidebar.activeTab = sidebarTab((int(m.sidebar.activeTab) + 1) % int(tabCount))
 		m.sidebar.itemCursor = 0
@@ -944,7 +970,8 @@ func (m model) updateSidebarContent(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+c":
 		return m, tea.Quit
 	case "esc", "h", "left":
-		// Фокус назад в sidebar
+		// Фокус назад в sidebar (левая панель)
+		m.sidebar.visible = true
 		m.mode = modeSidebar
 		return m, nil
 	case "m":
