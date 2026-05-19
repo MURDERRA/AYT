@@ -38,3 +38,9 @@ build/
 main.go.*
 
 go.mod.old
+ytc-*
+ytc_*
+ytc
+*.deb
+*.rpm
+

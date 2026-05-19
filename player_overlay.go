@@ -13,21 +13,27 @@ import (
 	"ytc/internal/mpvipc"
 	"ytc/internal/player"
 	"ytc/internal/search"
+	"ytc/internal/ytapi"
 )
 
 // ── Player state ──────────────────────────────────────────────────────────────
 
 type playerOverlayState struct {
-	Title    string
-	ThumbArt string  // кешированное ASCII/Sixel превью
-	Paused   bool
-	Pos      float64 // секунды
-	Duration float64 // секунды
-	Speed    float64 // множитель скорости (1.0 = нормальная)
-	BitRate  float64 // кбит/с суммарно (audio+video)
-	Width    int     // разрешение видео, пиксели
-	Height   int
-	Ready    bool // IPC подключён и данные получены
+	Title      string
+	VideoID    string  // для лайков/дизлайков/комментариев
+	ThumbArt   string  // кешированное ASCII/Sixel превью
+	Paused     bool
+	Pos        float64 // секунды
+	Duration   float64 // секунды
+	Speed      float64
+	BitRate    float64 // кбит/с
+	Width      int
+	Height     int
+	Ready      bool
+	Likes      int64
+	Dislikes   int64
+	LikeStatus string  // "liked", "disliked", ""
+	LikeMsg    string  // краткое сообщение о результате
 }
 
 // ── Messages ──────────────────────────────────────────────────────────────────
@@ -147,10 +153,37 @@ func (m model) updatePlayer(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "q":
-		// Выбор качества — откроется picker, после возврата остаёмся в modePlayer
 		m.qualityCursor = m.cfg.QualityIdx
 		m.prevMode = modePlayer
 		m.mode = modeQuality
+
+	case "l", "L":
+		if m.playerSt.VideoID != "" {
+			m.playerSt.LikeMsg = "👍 отправляем..."
+			return m, tea.Batch(
+				cmdSendLike(m.playerSt.VideoID, m.cfg.Browser, ytapi.ActionLike),
+			)
+		}
+
+	case "d", "D":
+		if m.playerSt.VideoID != "" {
+			m.playerSt.LikeMsg = "👎 отправляем..."
+			return m, tea.Batch(
+				cmdSendLike(m.playerSt.VideoID, m.cfg.Browser, ytapi.ActionDislike),
+			)
+		}
+
+	case "c", "C":
+		if m.playerSt.VideoID != "" {
+			m.mode = modeComments
+			if len(m.comments.comments) == 0 || m.comments.videoID != m.playerSt.VideoID {
+				m.comments.videoID = m.playerSt.VideoID
+				m.comments.loading = true
+				m.comments.err = ""
+				m.comments.cursor = 0
+				return m, cmdFetchComments(m.playerSt.VideoID, m.cfg.Browser)
+			}
+		}
 	}
 	return m, nil
 }
@@ -217,6 +250,27 @@ func (m model) viewPlayer() string {
 			dimStyle.Render(durStr) + "\n\n",
 	)
 
+	// ── Лайки/дизлайки ───────────────────────────────────────────────────────
+	voteLine := ""
+	if st.Likes > 0 || st.Dislikes > 0 {
+		likeStr := lipgloss.NewStyle().Foreground(okC).Render("👍 " + ytapi.FormatCount(st.Likes))
+		dislikeStr := ""
+		if st.Dislikes > 0 {
+			dislikeStr = "  " + dimStyle.Render("👎 "+ytapi.FormatCount(st.Dislikes))
+		}
+		statusStr := ""
+		if st.LikeStatus == "liked" {
+			statusStr = "  " + lipgloss.NewStyle().Foreground(okC).Bold(true).Render("✓ лайк поставлен")
+		} else if st.LikeStatus == "disliked" {
+			statusStr = "  " + dimStyle.Render("✓ дизлайк поставлен")
+		}
+		voteLine = likeStr + dislikeStr + statusStr
+		if st.LikeMsg != "" {
+			voteLine = dimStyle.Render(st.LikeMsg)
+		}
+		b.WriteString(voteLine + "\n")
+	}
+
 	// ── Инфо: разрешение, битрейт, скорость, качество ────────────────────────
 	var info []string
 	if st.Width > 0 && st.Height > 0 {
@@ -236,7 +290,7 @@ func (m model) viewPlayer() string {
 	b.WriteString(strings.Join(info, "  ·  ") + "\n\n")
 
 	// ── Управление ───────────────────────────────────────────────────────────
-	b.WriteString(dimStyle.Render("Space пауза  ·  q качество  ·  Esc выйти"))
+	b.WriteString(dimStyle.Render("Space пауза  ·  q качество  ·  l лайк  ·  d дизлайк  ·  c комменты  ·  Esc выйти"))
 
 	return lipgloss.Place(m.width, m.height,
 		lipgloss.Center, lipgloss.Center,
@@ -276,10 +330,13 @@ func (m model) startMPVOverlay(video search.Result) (tea.Model, tea.Cmd) {
 	m.mode = modePlayer
 	m.playerSt = playerOverlayState{
 		Title:    video.Title,
+		VideoID:  video.ID,
 		ThumbArt: m.thumbCache[video.ID],
+		Likes:    video.LikeCount,
 		Speed:    1.0,
 	}
-	return m, cmdWaitForMPVReady()
+	m.comments = commentsState{videoID: video.ID}
+	return m, tea.Batch(cmdWaitForMPVReady(), cmdFetchVotes(video.ID))
 }
 
 // startPlaylistOverlay запускает mpv с плейлистом URL-ов неблокирующе.

@@ -1,0 +1,17 @@
+Source: ytc
+Section: utils
+Priority: optional
+Maintainer: Your Name <you@example.com>
+Build-Depends: debhelper-compat (= 13), golang-go (>= 1.21)
+Standards-Version: 4.6.2
+Homepage: https://github.com/YOUR_USERNAME/ytc
+Rules-Requires-Root: no
+
+Package: ytc
+Architecture: any
+Depends: ${misc:Depends}, mpv, yt-dlp, chafa
+Recommends: firefox | chromium
+Description: YouTube TUI client
+ ytc is a terminal UI for YouTube that supports searching videos,
+ browsing watch history, playlists and subscriptions, playing via mpv,
+ viewing comments, and liking/disliking videos — all from the terminal.

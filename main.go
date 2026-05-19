@@ -68,6 +68,11 @@ var (
 	buttonNormalStyle   = lipgloss.NewStyle().Foreground(subtle).Padding(0, 3)
 
 	sidebarStyle        = lipgloss.NewStyle().Border(lipgloss.NormalBorder(), false, true, false, false).BorderForeground(subtle)
+	menuStripStyle      = lipgloss.NewStyle().
+				Border(lipgloss.NormalBorder(), false, true, false, false).
+				BorderForeground(subtle).
+				Foreground(subtle).
+				Align(lipgloss.Center)
 	sidebarTabActive    = lipgloss.NewStyle().Bold(true).Foreground(highlight).Background(lipgloss.AdaptiveColor{Light: "#FFF8E1", Dark: "#1a1200"}).PaddingLeft(1)
 	sidebarTabNormal    = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#555555", Dark: "#AAAAAA"}).PaddingLeft(1)
 	sidebarItemSelected = lipgloss.NewStyle().Foreground(highlight).Bold(true).PaddingLeft(2)
@@ -141,6 +146,7 @@ const (
 	modeSidebar
 	modeSidebarContent // фокус на контенте таба (список видео справа)
 	modePlayer         // воспроизведение через mpv overlay
+	modeComments       // просмотр комментариев
 )
 
 type sidebarTab int
@@ -229,11 +235,13 @@ type model struct {
 	mpvClient      *mpvipc.Client
 	playerSt       playerOverlayState
 	mpvCmd         *exec.Cmd
+	comments       commentsState
 }
 
 const (
-	sidebarWidth = 26
-	loadStep     = 50
+	sidebarWidth   = 26
+	menuStripWidth = 3  // ширина вертикальной полоски "(m)enu"
+	loadStep       = 50
 )
 
 func newModel(cfg *config.Config) model {
@@ -347,6 +355,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.thumbWidth = clampInt(contentW/4-4, 16, 50)
 		m.thumbHeight = clampInt(msg.Height/3-4, 5, 14)
 
+	case tea.MouseMsg:
+		// Клик по вертикальной полоске меню (левые 3 колонки)
+		if msg.Type == tea.MouseLeft && !m.sidebar.visible {
+			if msg.X < menuStripWidth {
+				return m.toggleSidebar()
+			}
+		}
+
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
@@ -379,6 +395,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateSidebarContent(msg)
 		case modePlayer:
 			return m.updatePlayer(msg)
+		case modeComments:
+			return m.updateComments(msg)
 		}
 
 	case searchDoneMsg:
@@ -455,6 +473,37 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.playerSt = msg.state
 			// следующий тик
 			cmds = append(cmds, cmdPlayerTick(m.mpvClient, m.playerSt))
+		}
+
+	case commentsDoneMsg:
+		m.comments.loading = false
+		if msg.err != nil {
+			m.comments.err = msg.err.Error()
+		} else {
+			m.comments.comments = msg.comments
+			m.comments.err = ""
+		}
+
+	case likeActionMsg:
+		if msg.err != nil {
+			m.playerSt.LikeMsg = "⚠ " + msg.err.Error()
+			m.playerSt.LikeStatus = ""
+		} else {
+			if msg.action == "like" {
+				m.playerSt.LikeMsg = ""
+				m.playerSt.LikeStatus = "liked"
+			} else if msg.action == "dislike" {
+				m.playerSt.LikeMsg = ""
+				m.playerSt.LikeStatus = "disliked"
+			} else {
+				m.playerSt.LikeMsg = ""
+				m.playerSt.LikeStatus = ""
+			}
+		}
+
+	case votesFetchedMsg:
+		if msg.err == nil && msg.votes != nil {
+			m.playerSt.Dislikes = msg.votes.Dislikes
 		}
 
 	case qualityChangedMsg:
@@ -1209,6 +1258,8 @@ func (m model) View() string {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.viewQuality())
 	case modePlayer:
 		return m.viewPlayer()
+	case modeComments:
+		return m.viewComments()
 	}
 
 	if m.sidebar.visible {
@@ -1218,7 +1269,23 @@ func (m model) View() string {
 			m.viewSidebarContent(contentW),
 		)
 	}
-	return m.viewContent(m.width)
+	// Показываем узкую полоску меню слева когда sidebar закрыт
+	strip := m.viewMenuStrip()
+	content := m.viewContent(m.width - menuStripWidth)
+	return lipgloss.JoinHorizontal(lipgloss.Top, strip, content)
+}
+
+// viewMenuStrip рисует вертикальную полоску слева с подсказкой "(m)enu".
+// Кликабельна мышкой (MouseLeft при X < menuStripWidth).
+func (m model) viewMenuStrip() string {
+	// Вертикальный текст: каждая буква на отдельной строке
+	lines := []string{"", "(", "m", ")", "e", "n", "u", ""}
+	// Заполняем до высоты экрана
+	for len(lines) < m.height {
+		lines = append(lines, "")
+	}
+	text := strings.Join(lines[:m.height], "\n")
+	return menuStripStyle.Width(menuStripWidth - 1).Height(m.height).Render(text)
 }
 
 func (m model) viewContent(w int) string {

@@ -1,5 +1,5 @@
-// Package mpvipc provides a minimal mpv JSON IPC client.
-// mpv docs: https://mpv.io/manual/stable/#json-ipc
+// Package mpvipc provides a minimal JSON IPC client for mpv.
+// Protocol: https://mpv.io/manual/stable/#json-ipc
 package mpvipc
 
 import (
@@ -12,16 +12,15 @@ import (
 	"time"
 )
 
-// Client — клиент к mpv IPC unix-сокету.
+// Client is an mpv IPC unix-socket client.
 type Client struct {
 	mu      sync.Mutex
 	conn    net.Conn
-	scanner *bufio.Scanner // персистентный сканер — важно для корректного чтения
+	scanner *bufio.Scanner
 	reqID   atomic.Int64
 }
 
-// Open подключается к unix-сокету.
-// mpv создаёт сокет при старте с флагом --input-ipc-server=PATH.
+// Open connects to the mpv IPC socket created with --input-ipc-server=PATH.
 func Open(sockPath string) (*Client, error) {
 	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
 	if err != nil {
@@ -32,12 +31,13 @@ func Open(sockPath string) (*Client, error) {
 	return &Client{conn: conn, scanner: scanner}, nil
 }
 
-// TryOpen пробует подключиться, возвращает nil при ошибке.
+// TryOpen connects to the socket, returning nil on failure.
 func TryOpen(sockPath string) *Client {
 	cl, _ := Open(sockPath)
 	return cl
 }
 
+// Close closes the connection.
 func (c *Client) Close() {
 	if c.conn != nil {
 		c.conn.Close()
@@ -55,8 +55,8 @@ type ipcResponse struct {
 	RequestID int64       `json:"request_id"`
 }
 
-// command отправляет команду и читает ответ построчно.
-// mpv пишет один JSON-объект на строку; между нашим ответом могут быть event-строки.
+// command sends a JSON command and reads the matching response line.
+// mpv writes one JSON object per line; unrelated events are skipped.
 func (c *Client) command(args ...interface{}) (interface{}, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -70,16 +70,14 @@ func (c *Client) command(args ...interface{}) (interface{}, error) {
 		return nil, fmt.Errorf("ipc write: %w", err)
 	}
 
-	// Читаем строки пока не найдём ответ с нашим request_id.
-	// scanner.Scan() буферизует данные между вызовами — это ключевое.
 	for c.scanner.Scan() {
 		c.conn.SetDeadline(time.Now().Add(5 * time.Second))
 		var resp ipcResponse
-		if err := json.Unmarshal(c.scanner.Bytes(), &resp); err != nil {
-			continue // event без request_id или некорректный JSON
+		if json.Unmarshal(c.scanner.Bytes(), &resp) != nil {
+			continue
 		}
 		if resp.RequestID != id {
-			continue // event или ответ на другой запрос
+			continue
 		}
 		if resp.Error != "" && resp.Error != "success" {
 			return nil, fmt.Errorf("mpv: %s", resp.Error)
@@ -92,18 +90,18 @@ func (c *Client) command(args ...interface{}) (interface{}, error) {
 	return nil, fmt.Errorf("ipc: connection closed")
 }
 
-// GetProperty возвращает значение свойства mpv.
+// GetProperty returns the value of an mpv property.
 func (c *Client) GetProperty(name string) (interface{}, error) {
 	return c.command("get_property", name)
 }
 
-// SetProperty устанавливает свойство mpv.
+// SetProperty sets an mpv property.
 func (c *Client) SetProperty(name string, value interface{}) error {
 	_, err := c.command("set_property", name, value)
 	return err
 }
 
-// GetString возвращает строковое свойство.
+// GetString returns a string mpv property.
 func (c *Client) GetString(name string) (string, error) {
 	v, err := c.GetProperty(name)
 	if err != nil {
@@ -115,7 +113,7 @@ func (c *Client) GetString(name string) (string, error) {
 	return fmt.Sprintf("%v", v), nil
 }
 
-// GetFloat64 возвращает числовое свойство mpv.
+// GetFloat64 returns a numeric mpv property.
 func (c *Client) GetFloat64(name string) (float64, error) {
 	v, err := c.GetProperty(name)
 	if err != nil {
@@ -130,7 +128,7 @@ func (c *Client) GetFloat64(name string) (float64, error) {
 	return 0, fmt.Errorf("unexpected type %T for %s", v, name)
 }
 
-// GetBool возвращает булевое свойство mpv.
+// GetBool returns a boolean mpv property.
 func (c *Client) GetBool(name string) (bool, error) {
 	v, err := c.GetProperty(name)
 	if err != nil {
@@ -142,24 +140,24 @@ func (c *Client) GetBool(name string) (bool, error) {
 	return false, nil
 }
 
-// IsAlive проверяет жив ли mpv через ping (get_property pid).
+// IsAlive checks whether mpv is still running.
 func (c *Client) IsAlive() bool {
 	_, err := c.GetProperty("pid")
 	return err == nil
 }
 
-// TogglePause переключает паузу.
+// TogglePause toggles playback pause.
 func (c *Client) TogglePause() error {
 	_, err := c.command("cycle", "pause")
 	return err
 }
 
-// Quit отправляет команду выхода mpv.
+// Quit sends the quit command to mpv.
 func (c *Client) Quit() {
 	c.command("quit") //nolint
 }
 
-// SetQualityAndReload устанавливает ytdl-format и перезагружает текущий файл.
+// SetQualityAndReload changes ytdl-format and reloads the current file.
 func (c *Client) SetQualityAndReload(ytdlFormat string) error {
 	if err := c.SetProperty("ytdl-format", ytdlFormat); err != nil {
 		return err

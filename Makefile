@@ -1,21 +1,21 @@
 BINARY   := ytc
 BUILD    := ./build
 INSTALL  := $(HOME)/.local/bin
+VERSION  := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
+LDFLAGS  := -ldflags="-s -w -X main.version=$(VERSION)"
 
 .PHONY: all deps build install run clean
 
 all: build
 
-# Запускать после клонирования — скачивает зависимости и генерирует go.sum
 deps:
 	go mod download
 	go mod tidy
 
 build:
 	mkdir -p $(BUILD)
-	go build -ldflags="-s -w" -o $(BUILD)/$(BINARY) ./
+	go build $(LDFLAGS) -o $(BUILD)/$(BINARY) ./
 
-# Устанавливает в ~/.local/bin (есть в PATH на Arch+illogical-impulse)
 install: build
 	install -Dm755 $(BUILD)/$(BINARY) $(INSTALL)/$(BINARY)
 	@echo "Installed: $(INSTALL)/$(BINARY)"
