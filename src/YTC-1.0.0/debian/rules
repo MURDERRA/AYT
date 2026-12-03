@@ -1,0 +1,17 @@
+#!/usr/bin/make -f
+export DH_VERBOSE=1
+export GOFLAGS=-trimpath
+export CGO_ENABLED=0
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	mkdir -p build
+	go build -ldflags="-s -w" -o build/ytc ./
+
+override_dh_auto_install:
+	install -Dm755 build/ytc $(CURDIR)/debian/ytc/usr/bin/ytc
+
+override_dh_auto_test:
+	true

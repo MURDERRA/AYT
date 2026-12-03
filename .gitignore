@@ -44,3 +44,6 @@ ytc
 *.deb
 *.rpm
 
+AGENTS.local.md
+.opencode
+opc_docs/
