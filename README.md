@@ -34,11 +34,23 @@ play via mpv with a live overlay, view comments, and like/dislike — all from t
 
 ## Dependencies
 
-| Package | Purpose |
-|---------|---------|
-| `mpv` | Video / audio playback |
-| `yt-dlp` | Stream URLs, metadata, comments |
-| `chafa` | Terminal thumbnail rendering |
+| Package | Purpose | Min version |
+|---------|---------|-------------|
+| `mpv` | Video / audio playback | any recent |
+| `yt-dlp` | Stream URLs, metadata, comments | **≥ 2026.11.23** |
+| `chafa` | Terminal thumbnail rendering | any recent |
+
+> ⚠ **yt-dlp version matters:** with yt-dlp older than `2026.11.23` YouTube rejects
+> stream-URL extraction (`yt-dlp -g`) with `The page needs to be reloaded` /
+> `Sign in to confirm you're not a bot`, and video playback in ytc fails with
+> `yt-dlp: exit status 1`. Update with:
+>
+> ```bash
+> yt-dlp -U          # pip / standalone binary
+> sudo pacman -S yt-dlp   # or your package manager
+> ```
+
+ytc checks the yt-dlp version at startup and shows a warning in the UI if it is outdated.
 
 Optional: `firefox`, `chromium`, `brave`, etc. — for cookie-based authentication.
 

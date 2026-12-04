@@ -15,6 +15,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"ytc/internal/config"
+	"ytc/internal/deps"
 	"ytc/internal/mpvipc"
 	"ytc/internal/player"
 	"ytc/internal/search"
@@ -67,12 +68,12 @@ var (
 	buttonSelectedStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFFFFF")).Background(highlight).Padding(0, 3)
 	buttonNormalStyle   = lipgloss.NewStyle().Foreground(subtle).Padding(0, 3)
 
-	sidebarStyle        = lipgloss.NewStyle().Border(lipgloss.NormalBorder(), false, true, false, false).BorderForeground(subtle)
-	menuStripStyle      = lipgloss.NewStyle().
-				Border(lipgloss.NormalBorder(), false, true, false, false).
-				BorderForeground(subtle).
-				Foreground(subtle).
-				Align(lipgloss.Center)
+	sidebarStyle   = lipgloss.NewStyle().Border(lipgloss.NormalBorder(), false, true, false, false).BorderForeground(subtle)
+	menuStripStyle = lipgloss.NewStyle().
+			Border(lipgloss.NormalBorder(), false, true, false, false).
+			BorderForeground(subtle).
+			Foreground(subtle).
+			Align(lipgloss.Center)
 	sidebarTabActive    = lipgloss.NewStyle().Bold(true).Foreground(highlight).Background(lipgloss.AdaptiveColor{Light: "#FFF8E1", Dark: "#1a1200"}).PaddingLeft(1)
 	sidebarTabNormal    = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#555555", Dark: "#AAAAAA"}).PaddingLeft(1)
 	sidebarItemSelected = lipgloss.NewStyle().Foreground(highlight).Bold(true).PaddingLeft(2)
@@ -121,8 +122,8 @@ type (
 		err     error
 	}
 
-	qualityChangedMsg  struct{ err error }
-	channelVideosMsg   struct {
+	qualityChangedMsg struct{ err error }
+	channelVideosMsg  struct {
 		results []search.Result
 		name    string
 		err     error
@@ -134,7 +135,7 @@ type (
 type viewMode int
 
 const (
-	modeSearch   viewMode = iota
+	modeSearch viewMode = iota
 	modeResults
 	modeAction
 	modeHelp
@@ -226,6 +227,7 @@ type model struct {
 	width          int
 	height         int
 	errMsg         string
+	depsWarning    string // предупреждение о версиях внешних зависимостей (yt-dlp)
 	settings       []settingItem
 	settingsCursor int
 	loadState      *loadingState
@@ -240,11 +242,11 @@ type model struct {
 
 const (
 	sidebarWidth   = 26
-	menuStripWidth = 3  // ширина вертикальной полоски "(m)enu"
+	menuStripWidth = 3 // ширина вертикальной полоски "(m)enu"
 	loadStep       = 50
 )
 
-func newModel(cfg *config.Config) model {
+func newModel(cfg *config.Config, depsWarning string) model {
 	ti := textinput.New()
 	ti.Placeholder = "Введите запрос и нажмите Enter..."
 	ti.Focus()
@@ -266,6 +268,7 @@ func newModel(cfg *config.Config) model {
 		thumbWidth:  36,
 		thumbHeight: 14,
 		mode:        modeSearch,
+		depsWarning: depsWarning,
 	}
 	m.initSettings()
 	return m
@@ -1333,7 +1336,7 @@ func (m model) viewSidebar() string {
 	// Подсказка по клавишам
 	if m.mode == modeSidebar {
 		b.WriteString("\n" + dimStyle.Width(w-2).Render("↑↓ таб · Enter контент") + "\n")
-		b.WriteString(dimStyle.Width(w-2).Render("Tab след. · m закрыть"))
+		b.WriteString(dimStyle.Width(w - 2).Render("Tab след. · m закрыть"))
 	} else {
 		b.WriteString("\n" + dimStyle.Width(w-2).Render("← фокус сюда · m закрыть"))
 	}
@@ -1359,6 +1362,9 @@ func (m model) viewSearchResults(w int) string {
 			b.WriteString(" " + dimStyle.Render("Enter поиск · ↓ результаты · Esc меню · m боковая панель") + "\n")
 		} else {
 			b.WriteString(" " + dimStyle.Render(fmt.Sprintf("%d результатов · ↓ к результатам", len(m.results))) + "\n")
+		}
+		if m.depsWarning != "" {
+			b.WriteString(" " + errorStyle.Render(m.depsWarning) + "\n")
 		}
 	} else {
 		parts := []string{fmt.Sprintf("%d видео", len(m.results))}
@@ -1428,7 +1434,7 @@ func (m model) viewSettings(w int) string {
 		if i == m.settingsCursor {
 			b.WriteString(selectedStyle.Width(w - 4).Render("> " + line))
 		} else {
-			b.WriteString(normalStyle.Width(w - 4).Render(" "+line))
+			b.WriteString(normalStyle.Width(w - 4).Render(" " + line))
 		}
 		b.WriteByte('\n')
 	}
@@ -1607,7 +1613,7 @@ func (m model) renderPreview(r search.Result, w int) string {
 		b.WriteString(dimStyle.Render("[загрузка превью…]"))
 	}
 	b.WriteString("\n")
-	b.WriteString(titleStyle.Width(w-2).Render(truncateRunes(r.Title, w-3)))
+	b.WriteString(titleStyle.Width(w - 2).Render(truncateRunes(r.Title, w-3)))
 	if r.Channel != "" {
 		b.WriteString("\n" + infoStyle.Render(" "+r.Channel))
 	}
@@ -1691,7 +1697,15 @@ func main() {
 		fmt.Fprintf(os.Stderr, "ytc: config error: %v\n", err)
 		os.Exit(1)
 	}
-	p := tea.NewProgram(newModel(cfg), tea.WithAltScreen(), tea.WithMouseCellMotion())
+	// Проверяем версию yt-dlp: на устаревших версиях YouTube отклоняет
+	// извлечение stream URL ("The page needs to be reloaded").
+	depsWarning := ""
+	if w, werr := deps.Warning(context.Background()); werr != nil {
+		depsWarning = "⚠ " + werr.Error()
+	} else {
+		depsWarning = w
+	}
+	p := tea.NewProgram(newModel(cfg, depsWarning), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "ytc: %v\n", err)
 		os.Exit(1)

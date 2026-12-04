@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"ytc/internal/deps"
 )
 
 // Result — одно видео из поиска или плейлиста.
@@ -126,9 +128,21 @@ func StreamURL(ctx context.Context, videoURL string, audioOnly bool, cookiesFile
 	args = append(args, videoURL)
 
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return "", "", fmt.Errorf("yt-dlp: %w", err)
+		stderrText := stderr.String()
+		// YouTube bot-check: проявляется на устаревших версиях yt-dlp.
+		// Даём пользователю понятную подсказку вместо "exit status 1".
+		if IsBotCheckError(stderrText) {
+			return "", "", fmt.Errorf(
+				"yt-dlp не смог получить stream URL (YouTube bot-check). "+
+					"Скорее всего, yt-dlp устарел — обновите: yt-dlp -U (требуется версия ≥ %s). "+
+					"Детали: %s",
+				deps.MinYTDLPVersion, firstLine(stderrText))
+		}
+		return "", "", fmt.Errorf("yt-dlp: %w (stderr: %s)", err, firstLine(stderrText))
 	}
 
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
@@ -138,6 +152,28 @@ func StreamURL(ctx context.Context, videoURL string, audioOnly bool, cookiesFile
 		audioStream = lines[1]
 	}
 	return videoStream, audioStream, nil
+}
+
+// firstLine возвращает первую непустую строку текста (для краткого сообщения об ошибке).
+func firstLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			if len(t) > 200 {
+				return t[:200] + "…"
+			}
+			return t
+		}
+	}
+	return ""
+}
+
+// IsBotCheckError определяет, что stderr yt-dlp содержит YouTube bot-check
+// ("The page needs to be reloaded" / "Sign in to confirm you're not a bot").
+// Такая ошибка обычно означает устаревший yt-dlp.
+func IsBotCheckError(stderr string) bool {
+	return strings.Contains(stderr, "page needs to be reloaded") ||
+		strings.Contains(stderr, "Sign in to confirm") ||
+		strings.Contains(stderr, "not a bot")
 }
 
 // ── internal ──────────────────────────────────────────────────────────────────
