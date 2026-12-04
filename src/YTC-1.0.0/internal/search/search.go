@@ -107,17 +107,73 @@ func SearchRaw(ctx context.Context, url string, maxResults int, cookiesFile stri
 
 // StreamURL разрешает прямой URL потока для воспроизведения через mpv.
 // Возвращает видео URL и опционально аудио URL (для DASH-форматов).
+//
+// При ошибке выполняет fallback: перебирает альтернативные format strings,
+// затем — fallback player_client'ы (без требования GVS PO token).
+// При bot-check возвращает понятную подсказку про обновление yt-dlp.
 func StreamURL(ctx context.Context, videoURL string, audioOnly bool, cookiesFile string, browser string) (string, string, error) {
-	format := "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
-	if audioOnly {
-		format = "bestaudio[ext=m4a]/bestaudio/best"
+	var lastErr error
+	var lastStderr string
+
+	for _, client := range streamFallbackClients {
+		for _, format := range streamFormats(audioOnly) {
+			args := buildStreamArgs(videoURL, format, cookiesFile, browser, client)
+			out, stderrText, err := runYtdlpG(ctx, args)
+			if err == nil {
+				lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+				videoStream := lines[0]
+				audioStream := ""
+				if len(lines) > 1 {
+					audioStream = lines[1]
+				}
+				return videoStream, audioStream, nil
+			}
+			lastErr, lastStderr = err, stderrText
+			// Bot-check не лечится сменой формата/клиента — выходим сразу
+			// с понятным сообщением.
+			if IsBotCheckError(stderrText) {
+				return "", "", fmt.Errorf(
+					"yt-dlp не смог получить stream URL (YouTube bot-check). "+
+						"Скорее всего, yt-dlp устарел — обновите: yt-dlp -U (требуется версия ≥ %s). "+
+						"Детали: %s",
+					deps.MinYTDLPVersion, firstLine(stderrText))
+			}
+		}
 	}
 
+	return "", "", fmt.Errorf("yt-dlp: %w (stderr: %s)", lastErr, firstLine(lastStderr))
+}
+
+// streamFormats возвращает format strings в порядке предпочтения.
+func streamFormats(audioOnly bool) []string {
+	if audioOnly {
+		return []string{
+			"bestaudio[ext=m4a]/bestaudio/best",
+			"bestaudio/best",
+			"best",
+		}
+	}
+	return []string{
+		"bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+		"bestvideo+bestaudio/best",
+		"best[ext=mp4]/best",
+	}
+}
+
+// streamFallbackClients — player_client'ы для fallback. Пустая строка — дефолтный
+// клиент (без --extractor-args). tv/android_vr/web_embedded не требуют GVS PO token.
+var streamFallbackClients = []string{"", "tv,android_vr,web_embedded"}
+
+// buildStreamArgs собирает аргументы `yt-dlp -g` для одного захода.
+func buildStreamArgs(videoURL, format, cookiesFile, browser, client string) []string {
 	args := []string{
 		"-g",
 		"-f", format,
 		"--no-warnings",
 		"--quiet",
+	}
+	if client != "" {
+		args = append(args, "--extractor-args", "youtube:player_client="+client)
 	}
 	if cookiesFile != "" {
 		args = append(args, "--cookies", cookiesFile)
@@ -126,32 +182,16 @@ func StreamURL(ctx context.Context, videoURL string, audioOnly bool, cookiesFile
 		args = append(args, "--cookies-from-browser", browser)
 	}
 	args = append(args, videoURL)
+	return args
+}
 
+// runYtdlpG выполняет `yt-dlp -g ...` и возвращает stdout, stderr и ошибку.
+func runYtdlpG(ctx context.Context, args []string) ([]byte, string, error) {
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
-	if err != nil {
-		stderrText := stderr.String()
-		// YouTube bot-check: проявляется на устаревших версиях yt-dlp.
-		// Даём пользователю понятную подсказку вместо "exit status 1".
-		if IsBotCheckError(stderrText) {
-			return "", "", fmt.Errorf(
-				"yt-dlp не смог получить stream URL (YouTube bot-check). "+
-					"Скорее всего, yt-dlp устарел — обновите: yt-dlp -U (требуется версия ≥ %s). "+
-					"Детали: %s",
-				deps.MinYTDLPVersion, firstLine(stderrText))
-		}
-		return "", "", fmt.Errorf("yt-dlp: %w (stderr: %s)", err, firstLine(stderrText))
-	}
-
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	videoStream := lines[0]
-	audioStream := ""
-	if len(lines) > 1 {
-		audioStream = lines[1]
-	}
-	return videoStream, audioStream, nil
+	return out, stderr.String(), err
 }
 
 // firstLine возвращает первую непустую строку текста (для краткого сообщения об ошибке).
