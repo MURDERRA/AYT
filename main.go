@@ -67,12 +67,12 @@ var (
 	buttonSelectedStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFFFFF")).Background(highlight).Padding(0, 3)
 	buttonNormalStyle   = lipgloss.NewStyle().Foreground(subtle).Padding(0, 3)
 
-	sidebarStyle        = lipgloss.NewStyle().Border(lipgloss.NormalBorder(), false, true, false, false).BorderForeground(subtle)
-	menuStripStyle      = lipgloss.NewStyle().
-				Border(lipgloss.NormalBorder(), false, true, false, false).
-				BorderForeground(subtle).
-				Foreground(subtle).
-				Align(lipgloss.Center)
+	sidebarStyle   = lipgloss.NewStyle().Border(lipgloss.NormalBorder(), false, true, false, false).BorderForeground(subtle)
+	menuStripStyle = lipgloss.NewStyle().
+			Border(lipgloss.NormalBorder(), false, true, false, false).
+			BorderForeground(subtle).
+			Foreground(subtle).
+			Align(lipgloss.Center)
 	sidebarTabActive    = lipgloss.NewStyle().Bold(true).Foreground(highlight).Background(lipgloss.AdaptiveColor{Light: "#FFF8E1", Dark: "#1a1200"}).PaddingLeft(1)
 	sidebarTabNormal    = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#555555", Dark: "#AAAAAA"}).PaddingLeft(1)
 	sidebarItemSelected = lipgloss.NewStyle().Foreground(highlight).Bold(true).PaddingLeft(2)
@@ -121,8 +121,8 @@ type (
 		err     error
 	}
 
-	qualityChangedMsg  struct{ err error }
-	channelVideosMsg   struct {
+	qualityChangedMsg struct{ err error }
+	channelVideosMsg  struct {
 		results []search.Result
 		name    string
 		err     error
@@ -134,7 +134,7 @@ type (
 type viewMode int
 
 const (
-	modeSearch   viewMode = iota
+	modeSearch viewMode = iota
 	modeResults
 	modeAction
 	modeHelp
@@ -240,7 +240,7 @@ type model struct {
 
 const (
 	sidebarWidth   = 26
-	menuStripWidth = 3  // ширина вертикальной полоски "(m)enu"
+	menuStripWidth = 3 // ширина вертикальной полоски "(m)enu"
 	loadStep       = 50
 )
 
@@ -943,21 +943,6 @@ func (m model) updateSidebar(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-func (m model) sidebarItemCount() int {
-	tab := m.sidebar.activeTab
-	switch tab {
-	case tabPlaylists:
-		if m.sidebar.openPlaylist != nil {
-			return maxInt(1, len(m.sidebar.results[tab]))
-		}
-		return maxInt(1, len(m.sidebar.playlists))
-	case tabSubscriptions:
-		return maxInt(1, len(m.sidebar.subs))
-	default:
-		return maxInt(1, len(m.sidebar.results[tab]))
-	}
-}
-
 func (m model) sidebarActivate() (tea.Model, tea.Cmd) {
 	tab := m.sidebar.activeTab
 	idx := m.sidebar.itemCursor
@@ -1039,7 +1024,7 @@ func (m model) updateSidebarContent(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case "down", "j":
-		maxIdx := m.sidebarItemCount() - 1
+		maxIdx := len(results) - 1
 		if m.sidebar.itemCursor < maxIdx {
 			m.sidebar.itemCursor++
 			if m.sidebar.itemCursor < len(results) {
@@ -1333,7 +1318,7 @@ func (m model) viewSidebar() string {
 	// Подсказка по клавишам
 	if m.mode == modeSidebar {
 		b.WriteString("\n" + dimStyle.Width(w-2).Render("↑↓ таб · Enter контент") + "\n")
-		b.WriteString(dimStyle.Width(w-2).Render("Tab след. · m закрыть"))
+		b.WriteString(dimStyle.Width(w - 2).Render("Tab след. · m закрыть"))
 	} else {
 		b.WriteString("\n" + dimStyle.Width(w-2).Render("← фокус сюда · m закрыть"))
 	}
@@ -1428,7 +1413,7 @@ func (m model) viewSettings(w int) string {
 		if i == m.settingsCursor {
 			b.WriteString(selectedStyle.Width(w - 4).Render("> " + line))
 		} else {
-			b.WriteString(normalStyle.Width(w - 4).Render(" "+line))
+			b.WriteString(normalStyle.Width(w - 4).Render(" " + line))
 		}
 		b.WriteByte('\n')
 	}
@@ -1607,7 +1592,7 @@ func (m model) renderPreview(r search.Result, w int) string {
 		b.WriteString(dimStyle.Render("[загрузка превью…]"))
 	}
 	b.WriteString("\n")
-	b.WriteString(titleStyle.Width(w-2).Render(truncateRunes(r.Title, w-3)))
+	b.WriteString(titleStyle.Width(w - 2).Render(truncateRunes(r.Title, w-3)))
 	if r.Channel != "" {
 		b.WriteString("\n" + infoStyle.Render(" "+r.Channel))
 	}
