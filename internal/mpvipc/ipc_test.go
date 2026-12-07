@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // mockMPVServer implements a minimal mpv IPC test server.
@@ -18,7 +19,13 @@ type mockMPVServer struct {
 	received []string // raw commands received
 	timePos  float64  // current "time-pos" value
 	path     string   // current "path" value
+	duration float64  // current "duration" value (для poll-фолбэка)
+
+	fileLoadedDelay time.Duration // задержка перед отправкой события file-loaded после loadfile
+
 	once     sync.Once
+	writer   *bufio.Writer // для отправки событий из горутин
+	writerMu sync.Mutex    // защита записи в writer
 }
 
 func newMockMPVServer(t *testing.T, sockPath string) *mockMPVServer {
@@ -31,8 +38,9 @@ func newMockMPVServer(t *testing.T, sockPath string) *mockMPVServer {
 	}
 
 	s := &mockMPVServer{
-		timePos: 120.5, // 2 minutes into playback
-		path:    "https://youtube.com/watch?v=test123",
+		timePos:  120.5, // 2 minutes into playback
+		path:     "https://youtube.com/watch?v=test123",
+		duration: 450.0, // 7.5 minutes duration
 	}
 
 	go func() {
@@ -47,6 +55,7 @@ func newMockMPVServer(t *testing.T, sockPath string) *mockMPVServer {
 		scanner.Buffer(make([]byte, 64*1024), 64*1024)
 
 		writer := bufio.NewWriter(conn)
+		s.writer = writer
 		defer writer.Flush()
 
 		for scanner.Scan() {
@@ -82,6 +91,8 @@ func newMockMPVServer(t *testing.T, sockPath string) *mockMPVServer {
 						resp["data"] = s.timePos
 					case "path":
 						resp["data"] = s.path
+					case "duration":
+						resp["data"] = s.duration
 					case "pid":
 						resp["data"] = float64(12345)
 					default:
@@ -100,11 +111,17 @@ func newMockMPVServer(t *testing.T, sockPath string) *mockMPVServer {
 						}
 					}
 				}
+			case "observe_property", "unobserve_property":
+				// Accept observe/unobserve commands
 			case "command":
 				if len(cmd) > 1 {
 					subcmd, _ := cmd[1].(string)
 					if subcmd == "loadfile" || subcmd == "audio-add" {
 						// Accept the reload / audio track addition
+						if subcmd == "loadfile" && s.fileLoadedDelay > 0 {
+							// Эмулируем событие file-loaded после задержки
+							go s.sendFileLoadedEvent()
+						}
 					}
 				}
 			case "quit":
@@ -121,6 +138,24 @@ func newMockMPVServer(t *testing.T, sockPath string) *mockMPVServer {
 	return s
 }
 
+// sendFileLoadedEvent отправляет асинхронное событие property-change file-loaded: true
+// после задержки fileLoadedDelay.
+func (s *mockMPVServer) sendFileLoadedEvent() {
+	time.Sleep(s.fileLoadedDelay)
+	event := map[string]interface{}{
+		"event": "property-change",
+		"name":  "file-loaded",
+		"data":  true,
+	}
+	data, _ := json.Marshal(event)
+	data = append(data, '\n')
+
+	s.writerMu.Lock()
+	defer s.writerMu.Unlock()
+	s.writer.Write(data)
+	s.writer.Flush()
+}
+
 func (s *mockMPVServer) close() {
 	s.once.Do(func() {
 		if s.conn != nil {
@@ -134,6 +169,7 @@ func TestReloadWithStreamsPreservesTimePos(t *testing.T) {
 	defer os.Remove(sockPath)
 
 	server := newMockMPVServer(t, sockPath)
+	server.fileLoadedDelay = 50 * time.Millisecond //	file-loaded приходит быстро
 	defer server.close()
 
 	cl, err := Open(sockPath)

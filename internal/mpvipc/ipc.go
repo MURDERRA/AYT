@@ -336,6 +336,15 @@ func (c *Client) ReloadWithStreams(videoURL, audioURL string) error {
 		}
 	}
 
+	// Subscribe to file-loaded event BEFORE loadfile to avoid race condition.
+	// Если подписка не удалась — используем старый sleep-based подход.
+	fileLoadedCh, obsErr := c.observeProperty("file-loaded")
+	defer func() {
+		if obsErr == nil {
+			_ = c.UnobserveProperty("file-loaded")
+		}
+	}()
+
 	// Reload video with new direct URL.
 	if _, err := c.command("loadfile", videoURL, "replace"); err != nil {
 		return fmt.Errorf("loadfile video: %w", err)
@@ -350,15 +359,54 @@ func (c *Client) ReloadWithStreams(videoURL, audioURL string) error {
 	}
 
 	// Restore playback position if we had one.
-	// Wait briefly for the new file to start loading before seeking.
 	if timePos > 0 {
-		// Small delay to let mpv begin loading the new stream
-		time.Sleep(300 * time.Millisecond)
-		if err := c.SetProperty("time-pos", timePos); err != nil {
-			// Non-fatal: position restore failed, video will play from start
-			fmt.Fprintf(os.Stderr, "ytc: time-pos restore failed (non-fatal): %v\n", err)
+		if obsErr == nil {
+			// Ждём file-loaded: true (3с таймаут), затем фолбэк на poll duration (2с)
+			if err := c.waitForFileLoadedAndSeek(fileLoadedCh, timePos); err != nil {
+				// Non-fatal: position restore failed, video will play from start
+				fmt.Fprintf(os.Stderr, "ytc: time-pos restore failed (non-fatal): %v\n", err)
+			}
+		} else {
+			// Fallback: старый sleep-based подход при ошибке подписки
+			time.Sleep(300 * time.Millisecond)
+			if err := c.SetProperty("time-pos", timePos); err != nil {
+				// Non-fatal: position restore failed, video will play from start
+				fmt.Fprintf(os.Stderr, "ytc: time-pos restore failed (non-fatal): %v\n", err)
+			}
 		}
 	}
 
 	return nil
+}
+
+// waitForFileLoadedAndSeek ждёт события file-loaded: true (таймаут 3с),
+// затем вызывает SetProperty("time-pos", pos). Если событие не пришло,
+// переходит на фолбэк: poll duration 20×100мс (макс. 2с).
+func (c *Client) waitForFileLoadedAndSeek(ch chan interface{}, timePos float64) error {
+	// Phase 1: Ждём file-loaded: true в течение 3 секунд.
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+
+	timedOut := false
+	for !timedOut {
+		select {
+		case data := <-ch:
+			if loaded, ok := data.(bool); ok && loaded {
+				return c.SetProperty("time-pos", timePos)
+			}
+			// file-loaded: false — продолжаем ждать true
+		case <-timer.C:
+			timedOut = true
+		}
+	}
+
+	// Phase 2: Фолбэк — poll duration (макс. 2 секунд).
+	for i := 0; i < 20; i++ {
+		dur, _ := c.GetFloat64("duration")
+		if dur > 0 {
+			return c.SetProperty("time-pos", timePos)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("timeout waiting for new file to load")
 }
