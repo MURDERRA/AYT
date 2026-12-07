@@ -261,6 +261,64 @@ func (c *Client) Quit() {
 	c.command("quit") //nolint
 }
 
+// observeProperty подписывается на изменения свойства в mpv через observe_property.
+// Создаёт канал с буфером 16 и регистрирует его в eventHandlers[name].
+// Возвращает канал для получения событий property-change.
+func (c *Client) observeProperty(name string) (chan interface{}, error) {
+	ch := make(chan interface{}, 16)
+
+	c.eventMu.Lock()
+	c.eventHandlers[name] = append(c.eventHandlers[name], ch)
+	c.eventMu.Unlock()
+
+	_, err := c.command("observe_property", name)
+	if err != nil {
+		c.eventMu.Lock()
+		c.eventHandlers[name] = removeChannel(c.eventHandlers[name], ch)
+		c.eventMu.Unlock()
+		return nil, fmt.Errorf("observe_property %s: %w", name, err)
+	}
+	return ch, nil
+}
+
+// UnobserveProperty отписывается от свойства через unobserve_property
+// и удаляет все зарегистрированные каналы для этого имени.
+func (c *Client) UnobserveProperty(name string) error {
+	c.eventMu.Lock()
+	delete(c.eventHandlers, name)
+	c.eventMu.Unlock()
+
+	_, err := c.command("unobserve_property", name)
+	return err
+}
+
+// WaitForProperty блокирует до получения события property-change для name
+// или истечения таймаута. При ошибке подписки возвращает ошибку сразу.
+func (c *Client) WaitForProperty(name string, timeout time.Duration) (interface{}, error) {
+	ch, err := c.observeProperty(name)
+	if err != nil {
+		return nil, err
+	}
+	defer c.UnobserveProperty(name)
+
+	select {
+	case data := <-ch:
+		return data, nil
+	case <-time.After(timeout):
+		return nil, fmt.Errorf("timeout waiting for property %s", name)
+	}
+}
+
+// removeChannel удаляет канал из списка каналов свойства.
+func removeChannel(chans []chan interface{}, ch chan interface{}) []chan interface{} {
+	for i, c := range chans {
+		if c == ch {
+			return append(chans[:i], chans[i+1:]...)
+		}
+	}
+	return chans
+}
+
 // ReloadWithStreams перезагружает воспроизведение с новыми прямыми stream URL,
 // сохраняя позицию (time-pos). Это реальная смена качества: ytc резолвит
 // новые URL через yt-dlp с нужным форматом и передаёт их сюда.
