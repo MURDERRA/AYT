@@ -3,6 +3,7 @@ package player
 import (
 	"fmt"
 	"os/exec"
+	"path/filepath"
 
 	"ytc/internal/config"
 	"ytc/internal/search"
@@ -19,6 +20,8 @@ func NewMPVOverlayCmd(video search.Result, cfg *config.Config) *exec.Cmd {
 		fmt.Sprintf("--title=%s", video.Title),
 		"--really-quiet",
 		"--input-ipc-server=" + MPVSockPath(),
+		// Логи mpv пишем в папку logs/
+		"--log-file=" + filepath.Join("logs", "mpv.log"),
 		// Явно отключаем terminal input/output — терминал остаётся за TUI
 		"--input-terminal=no",
 		"--terminal=no",
@@ -46,6 +49,8 @@ func PlaylistOverlayCmd(cfg *config.Config, quality config.Quality, urls []strin
 		"--ytdl",
 		"--ytdl-format=" + format,
 		"--input-ipc-server=" + MPVSockPath(),
+		// Логи mpv пишем в папку logs/
+		"--log-file=" + filepath.Join("logs", "mpv.log"),
 		"--input-terminal=no",
 		"--terminal=no",
 	}

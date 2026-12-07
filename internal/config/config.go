@@ -10,20 +10,21 @@ import (
 
 // Quality — пресеты качества видео.
 type Quality struct {
-	Label  string // отображается в UI: "1080p HD", "720p", etc.
-	Format string // yt-dlp format string
+	Label   string // отображается в UI: "1080p HD", "720p", etc.
+	Format  string // yt-dlp format string
+	Bitrate int    // примерный битрейт в Кб/с для визуального различия (0 = неизвестно)
 }
 
 // Qualities — список доступных пресетов.
 var Qualities = []Quality{
-	{"Авто (лучшее)",  "bestvideo+bestaudio/best"},
-	{"4K  (2160p)",    "bestvideo[height<=2160]+bestaudio/best"},
-	{"2K  (1440p)",    "bestvideo[height<=1440]+bestaudio/best"},
-	{"HD  (1080p)",    "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best"},
-	{"HD  (720p)",     "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best"},
-	{"SD  (480p)",     "bestvideo[height<=480]+bestaudio/best"},
-	{"SD  (360p)",     "bestvideo[height<=360]+bestaudio/best"},
-	{"Только аудио",   "bestaudio[ext=m4a]/bestaudio/best"},
+	{"Авто (лучшее)", "bestvideo+bestaudio/best", 0},
+	{"4K  (2160p)", "bestvideo[height<=2160]+bestaudio/best", 25000},
+	{"2K  (1440p)", "bestvideo[height<=1440]+bestaudio/best", 12000},
+	{"HD  (1080p)", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best", 6000},
+	{"HD  (720p)", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best", 3000},
+	{"SD  (480p)", "bestvideo[height<=480]+bestaudio/best", 1500},
+	{"SD  (360p)", "bestvideo[height<=360]+bestaudio/best", 800},
+	{"Только аудио", "bestaudio[ext=m4a]/bestaudio/best", 160},
 }
 
 type Config struct {

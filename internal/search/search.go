@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -110,7 +112,13 @@ func StreamURL(ctx context.Context, videoURL string, audioOnly bool, cookiesFile
 	if audioOnly {
 		format = "bestaudio[ext=m4a]/bestaudio/best"
 	}
+	return StreamURLWithFormat(ctx, videoURL, format, cookiesFile, browser)
+}
 
+// StreamURLWithFormat — как StreamURL, но с явным yt-dlp format string.
+// Используется для смены качества на лету: резолвим новые stream URL
+// с нужным форматом и передаём их в mpv через loadfile.
+func StreamURLWithFormat(ctx context.Context, videoURL string, format string, cookiesFile string, browser string) (string, string, error) {
 	args := []string{
 		"-g",
 		"-f", format,
@@ -126,6 +134,9 @@ func StreamURL(ctx context.Context, videoURL string, audioOnly bool, cookiesFile
 	args = append(args, videoURL)
 
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	if err := redirectYtdlpStderr(cmd); err != nil {
+		return "", "", fmt.Errorf("yt-dlp log redirect: %w", err)
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return "", "", fmt.Errorf("yt-dlp: %w", err)
@@ -157,6 +168,9 @@ type ytdlpEntry struct {
 
 func runYtdlp(ctx context.Context, args []string) ([]Result, error) {
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	if err := redirectYtdlpStderr(cmd); err != nil {
+		return nil, fmt.Errorf("yt-dlp log redirect: %w", err)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -235,4 +249,18 @@ func anyToInt(v interface{}) int {
 		return n
 	}
 	return 0
+}
+
+// redirectYtdlpStderr перенаправляет stderr yt-dlp в файл logs/yt-dlp.log
+// для отладки проблем с воспроизведением.
+func redirectYtdlpStderr(cmd *exec.Cmd) error {
+	if err := os.MkdirAll("logs", 0o755); err != nil {
+		return err
+	}
+	logFile, err := os.OpenFile(filepath.Join("logs", "yt-dlp.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	cmd.Stderr = logFile
+	return nil
 }

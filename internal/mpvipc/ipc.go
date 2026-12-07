@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -157,15 +159,46 @@ func (c *Client) Quit() {
 	c.command("quit") //nolint
 }
 
-// SetQualityAndReload changes ytdl-format and reloads the current file.
-func (c *Client) SetQualityAndReload(ytdlFormat string) error {
-	if err := c.SetProperty("ytdl-format", ytdlFormat); err != nil {
-		return err
-	}
-	path, err := c.GetString("path")
+// ReloadWithStreams перезагружает воспроизведение с новыми прямыми stream URL,
+// сохраняя позицию (time-pos). Это реальная смена качества: ytc резолвит
+// новые URL через yt-dlp с нужным форматом и передаёт их сюда.
+// videoURL — новый прямой видео URL, audioURL — новый прямой аудио URL (может быть "").
+func (c *Client) ReloadWithStreams(videoURL, audioURL string) error {
+	// Save current playback position before reloading.
+	timePos, err := c.GetFloat64("time-pos")
 	if err != nil {
-		return err
+		// "property unavailable" — mpv не готов или позиция недоступна, используем 0
+		if strings.Contains(err.Error(), "property unavailable") {
+			fmt.Fprintf(os.Stderr, "ytc: time-pos unavailable, using 0: %v\n", err)
+			timePos = 0
+		} else {
+			return err
+		}
 	}
-	_, err = c.command("loadfile", path, "replace")
-	return err
+
+	// Reload video with new direct URL.
+	if _, err := c.command("loadfile", videoURL, "replace"); err != nil {
+		return fmt.Errorf("loadfile video: %w", err)
+	}
+
+	// Add new audio track if provided (external audio from yt-dlp DASH).
+	// Non-fatal: mpv may already have an audio track from --audio-file at startup.
+	if audioURL != "" {
+		if _, err := c.command("audio-add", audioURL, "auto"); err != nil {
+			fmt.Fprintf(os.Stderr, "ytc: audio-add failed (non-fatal, keeping existing audio): %v\n", err)
+		}
+	}
+
+	// Restore playback position if we had one.
+	// Wait briefly for the new file to start loading before seeking.
+	if timePos > 0 {
+		// Small delay to let mpv begin loading the new stream
+		time.Sleep(300 * time.Millisecond)
+		if err := c.SetProperty("time-pos", timePos); err != nil {
+			// Non-fatal: position restore failed, video will play from start
+			fmt.Fprintf(os.Stderr, "ytc: time-pos restore failed (non-fatal): %v\n", err)
+		}
+	}
+
+	return nil
 }

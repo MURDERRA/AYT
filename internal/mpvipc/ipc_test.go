@@ -1,0 +1,214 @@
+package mpvipc
+
+import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// mockMPVServer implements a minimal mpv IPC test server.
+// It handles the JSON IPC protocol used by ReloadWithStreams.
+type mockMPVServer struct {
+	conn     net.Conn
+	received []string // raw commands received
+	timePos  float64  // current "time-pos" value
+	path     string   // current "path" value
+	once     sync.Once
+}
+
+func newMockMPVServer(t *testing.T, sockPath string) *mockMPVServer {
+	// Clean up any leftover socket
+	_ = os.Remove(sockPath)
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("failed to listen on unix socket: %v", err)
+	}
+
+	s := &mockMPVServer{
+		timePos: 120.5, // 2 minutes into playback
+		path:    "https://youtube.com/watch?v=test123",
+	}
+
+	go func() {
+		defer ln.Close()
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		s.conn = conn
+		defer conn.Close()
+		scanner := bufio.NewScanner(conn)
+		scanner.Buffer(make([]byte, 64*1024), 64*1024)
+
+		writer := bufio.NewWriter(conn)
+		defer writer.Flush()
+
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			s.received = append(s.received, line)
+
+			var req struct {
+				Command   []interface{} `json:"command"`
+				RequestID int64         `json:"request_id"`
+			}
+			if err := json.Unmarshal([]byte(line), &req); err != nil {
+				continue
+			}
+
+			resp := map[string]interface{}{
+				"request_id": req.RequestID,
+				"error":      "success",
+			}
+
+			cmd := req.Command
+			if len(cmd) == 0 {
+				continue
+			}
+
+			cmd0, _ := cmd[0].(string)
+
+			switch cmd0 {
+			case "get_property":
+				if len(cmd) > 1 {
+					prop, _ := cmd[1].(string)
+					switch prop {
+					case "time-pos":
+						resp["data"] = s.timePos
+					case "path":
+						resp["data"] = s.path
+					case "pid":
+						resp["data"] = float64(12345)
+					default:
+						resp["data"] = nil
+					}
+				}
+			case "set_property":
+				if len(cmd) > 1 {
+					prop, _ := cmd[1].(string)
+					if prop == "time-pos" {
+						if len(cmd) > 2 {
+							switch v := cmd[2].(type) {
+							case float64:
+								s.timePos = v
+							}
+						}
+					}
+				}
+			case "command":
+				if len(cmd) > 1 {
+					subcmd, _ := cmd[1].(string)
+					if subcmd == "loadfile" || subcmd == "audio-add" {
+						// Accept the reload / audio track addition
+					}
+				}
+			case "quit":
+				return
+			}
+
+			data, _ := json.Marshal(resp)
+			data = append(data, '\n')
+			writer.Write(data)
+			writer.Flush()
+		}
+	}()
+
+	return s
+}
+
+func (s *mockMPVServer) close() {
+	s.once.Do(func() {
+		if s.conn != nil {
+			s.conn.Close()
+		}
+	})
+}
+
+func TestReloadWithStreamsPreservesTimePos(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "ytc-test-mpv.sock")
+	defer os.Remove(sockPath)
+
+	server := newMockMPVServer(t, sockPath)
+	defer server.close()
+
+	cl, err := Open(sockPath)
+	if err != nil {
+		t.Fatalf("failed to open IPC client: %v", err)
+	}
+	defer cl.Close()
+
+	// Capture time-pos before
+	before, _ := cl.GetFloat64("time-pos")
+	if before != 120.5 {
+		t.Fatalf("expected initial time-pos=120.5, got %v", before)
+	}
+
+	// Change quality — this should save time-pos, loadfile new streams, and restore time-pos
+	newVideoURL := "https://rr1---sn-test.googlevideo.com/videoplayback?itag=398"
+	newAudioURL := "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140"
+	err = cl.ReloadWithStreams(newVideoURL, newAudioURL)
+	if err != nil {
+		t.Fatalf("ReloadWithStreams failed: %v", err)
+	}
+
+	// Verify commands were sent in correct order
+	received := strings.Join(server.received, "|")
+	if !strings.Contains(received, `"get_property","time-pos"`) {
+		t.Fatalf("expected get_property time-pos to be called first, got: %s", received)
+	}
+	if !strings.Contains(received, `"loadfile"`) {
+		t.Fatalf("expected loadfile command, got: %s", received)
+	}
+	if !strings.Contains(received, `"audio-add"`) {
+		t.Fatalf("expected audio-add command, got: %s", received)
+	}
+	if !strings.Contains(received, `"set_property","time-pos"`) {
+		t.Fatalf("expected set_property time-pos to restore position, got: %s", received)
+	}
+
+	// Verify time-pos was restored after reload
+	after, _ := cl.GetFloat64("time-pos")
+	if after != 120.5 {
+		t.Fatalf("expected time-pos restored to 120.5, got %v", after)
+	}
+}
+
+func TestReloadWithStreamsWithZeroTimePos(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "ytc-test-mpv2.sock")
+	defer os.Remove(sockPath)
+
+	server := newMockMPVServer(t, sockPath)
+	server.timePos = 0 // no playback position yet
+	defer server.close()
+
+	cl, err := Open(sockPath)
+	if err != nil {
+		t.Fatalf("failed to open IPC client: %v", err)
+	}
+	defer cl.Close()
+
+	newVideoURL := "https://rr1---sn-test.googlevideo.com/videoplayback?itag=398"
+	newAudioURL := "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140"
+	err = cl.ReloadWithStreams(newVideoURL, newAudioURL)
+	if err != nil {
+		t.Fatalf("ReloadWithStreams failed: %v", err)
+	}
+
+	received := strings.Join(server.received, "|")
+	// When time-pos is 0, it should NOT try to restore it
+	if strings.Contains(received, `"set_property","time-pos"`) {
+		t.Fatalf("expected NO time-pos restore when initial position is 0, got: %s", received)
+	}
+	// But loadfile and audio-add should still be called
+	if !strings.Contains(received, `"loadfile"`) {
+		t.Fatalf("expected loadfile command, got: %s", received)
+	}
+	if !strings.Contains(received, `"audio-add"`) {
+		t.Fatalf("expected audio-add command, got: %s", received)
+	}
+}

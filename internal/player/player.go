@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 
 	"ytc/internal/config"
 	"ytc/internal/search"
@@ -32,6 +33,8 @@ func buildMPVArgs(title, videoURL, audioURL string, cfg *config.Config) []string
 		"--really-quiet",
 		// IPC сокет для смены качества на лету
 		"--input-ipc-server=" + MPVSockPath(),
+		// Логи mpv пишем в папку logs/
+		"--log-file=" + filepath.Join("logs", "mpv.log"),
 	}
 
 	if cfg.AudioOnly {

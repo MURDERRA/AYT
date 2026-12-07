@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -236,6 +237,10 @@ type model struct {
 	playerSt       playerOverlayState
 	mpvCmd         *exec.Cmd
 	comments       commentsState
+	statusMsg      string // временное сообщение о статусе (смена качества и т.п.)
+	// currentWatchURL — YouTube watch URL текущего видео. Нужен для реальной
+	// смены качества: резолвим новые stream URL через yt-dlp и грузим их в mpv.
+	currentWatchURL string
 }
 
 const (
@@ -507,7 +512,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case qualityChangedMsg:
-		// quality change attempt done — ignore error silently
+		if msg.err != nil {
+			m.errMsg = "Ошибка смены качества: " + msg.err.Error()
+		} else {
+			m.statusMsg = "Качество изменено без перезапуска"
+		}
 
 	case channelVideosMsg:
 		if msg.err != nil {
@@ -850,16 +859,36 @@ func (m model) updateQuality(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		_ = config.Save(m.cfg)
 		m.mode = m.prevMode
 
-		// Попытка изменить качество на лету через IPC
+		// Реальная смена качества на лету: mpv играет прямые googlevideo URL,
+		// поэтому просто поменять ytdl-format недостаточно — резолвим новые
+		// stream URL через yt-dlp с нужным форматом и loadfile их в mpv.
 		if m.mpvClient == nil {
 			m.mpvClient = mpvipc.TryOpen(player.MPVSockPath())
 		}
-		if m.mpvClient != nil && m.mpvClient.IsAlive() {
+		if m.mpvClient != nil && m.mpvClient.IsAlive() && m.currentWatchURL != "" {
 			q := qualities[m.qualityCursor]
 			cl := m.mpvClient
+			watchURL := m.currentWatchURL
+			browser := m.cfg.Browser
 			return m, func() tea.Msg {
-				return qualityChangedMsg{cl.SetQualityAndReload(q.Format)}
+				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+				defer cancel()
+				vs, as, err := search.StreamURLWithFormat(ctx, watchURL, q.Format, "", browser)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "ytc: quality change failed (yt-dlp resolve): %v\n", err)
+					return qualityChangedMsg{err: err}
+				}
+				fmt.Fprintf(os.Stderr, "ytc: resolved new streams: video=%s audio=%s\n", vs, as)
+				err = cl.ReloadWithStreams(vs, as)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "ytc: quality change failed (ipc): %v\n", err)
+				} else {
+					fmt.Fprintf(os.Stderr, "ytc: quality changed to %s (~%d Кб/с), new stream loaded, position preserved\n", q.Label, q.Bitrate)
+				}
+				return qualityChangedMsg{err: err}
 			}
+		} else {
+			fmt.Fprintf(os.Stderr, "ytc: mpv IPC not available — quality change will apply on next playback start\n")
 		}
 	}
 	return m, nil
@@ -1353,6 +1382,9 @@ func (m model) viewSearchResults(w int) string {
 			parts = append(parts, okStyle.Render("✓ все"))
 		}
 		parts = append(parts, infoStyle.Render("◈ "+m.cfg.CurrentQuality().Label))
+		if q := m.cfg.CurrentQuality(); q.Bitrate > 0 {
+			parts = append(parts, dimStyle.Render(fmt.Sprintf("~%d Кб/с", q.Bitrate)))
+		}
 		b.WriteString(" " + strings.Join(parts, "  ·  ") + "\n")
 		b.WriteString(" " + dimStyle.Render("↑↓ навигация · Enter воспроизвести · q качество · / поиск · m панель") + "\n")
 	}
@@ -1546,13 +1578,21 @@ func (m model) viewQuality() string {
 			check = "✓ "
 		}
 		label := check + q.Label
+		if q.Bitrate > 0 {
+			label += fmt.Sprintf("  ~%d Кб/с", q.Bitrate)
+		}
 		if i == m.qualityCursor {
 			b.WriteString(selectedStyle.Width(44).Render("> "+label) + "\n")
 		} else {
 			b.WriteString(normalStyle.Width(44).Render("  "+label) + "\n")
 		}
 	}
-	b.WriteString("\n" + dimStyle.Render("↑/↓ выбор · Enter применить · Esc отмена"))
+	if m.statusMsg != "" {
+		b.WriteString("\n" + okStyle.Render(m.statusMsg) + "\n")
+		m.statusMsg = ""
+	} else {
+		b.WriteString("\n" + dimStyle.Render("↑/↓ выбор · Enter применить · Esc отмена"))
+	}
 	return modalStyle.Width(50).Render(b.String())
 }
 
@@ -1671,6 +1711,19 @@ func minInt(a, b int) int {
 }
 
 func main() {
+	// Перенаправляем все stderr-логи (ytc, зависимости) в папку logs/
+	if err := os.MkdirAll("logs", 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "ytc: cannot create logs dir: %v\n", err)
+		os.Exit(1)
+	}
+	logFile, err := os.OpenFile(filepath.Join("logs", "ytc.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ytc: cannot open log file: %v\n", err)
+		os.Exit(1)
+	}
+	defer logFile.Close()
+	os.Stderr = logFile
+
 	cfg, err := config.Load()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ytc: config error: %v\n", err)

@@ -20,8 +20,8 @@ import (
 
 type playerOverlayState struct {
 	Title      string
-	VideoID    string  // для лайков/дизлайков/комментариев
-	ThumbArt   string  // кешированное ASCII/Sixel превью
+	VideoID    string // для лайков/дизлайков/комментариев
+	ThumbArt   string // кешированное ASCII/Sixel превью
 	Paused     bool
 	Pos        float64 // секунды
 	Duration   float64 // секунды
@@ -32,8 +32,8 @@ type playerOverlayState struct {
 	Ready      bool
 	Likes      int64
 	Dislikes   int64
-	LikeStatus string  // "liked", "disliked", ""
-	LikeMsg    string  // краткое сообщение о результате
+	LikeStatus string // "liked", "disliked", ""
+	LikeMsg    string // краткое сообщение о результате
 }
 
 // ── Messages ──────────────────────────────────────────────────────────────────
@@ -323,6 +323,8 @@ func (m model) startMPVOverlay(video search.Result) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.mpvCmd = cmd
+	// Запоминаем watch URL — нужен для реальной смены качества через yt-dlp + IPC
+	m.currentWatchURL = video.URL
 	m.prevMode = m.mode
 	if m.prevMode == modeLoading {
 		m.prevMode = modeResults
@@ -347,6 +349,9 @@ func (m model) startPlaylistOverlay(urls []string, quality config.Quality) (tea.
 		return m, nil
 	}
 	m.mpvCmd = cmd
+	// В режиме плейлиста mpv сам резолвит watch URL через ytdl_hook,
+	// currentWatchURL не используется
+	m.currentWatchURL = ""
 	m.prevMode = m.mode
 	m.mode = modePlayer
 	title := "Плейлист"
