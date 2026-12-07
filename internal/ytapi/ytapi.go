@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -14,6 +15,34 @@ import (
 	"strings"
 	"time"
 )
+
+// retryWithBackoff executes fn up to maxAttempts times with exponential backoff.
+// If all attempts fail, returns the last error.
+func retryWithBackoff(ctx context.Context, maxAttempts int, baseDelay time.Duration, fn func() error) error {
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lastErr = fn()
+		if lastErr == nil {
+			return nil
+		}
+		// Don't retry on context cancellation or non-retriable errors
+		if errors.Is(lastErr, context.Canceled) || errors.Is(lastErr, context.DeadlineExceeded) {
+			return lastErr
+		}
+		if attempt < maxAttempts {
+			delay := baseDelay * time.Duration(1<<(attempt-1)) // exponential: 1x, 2x, 4x...
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+	}
+	return fmt.Errorf("after %d attempts: %w", maxAttempts, lastErr)
+}
 
 // ── Comments ──────────────────────────────────────────────────────────────────
 
@@ -42,7 +71,7 @@ type ytInfo struct {
 	Comments []ytComment `json:"comments"`
 }
 
-// FetchComments fetches YouTube comments via yt-dlp.
+// FetchComments fetches YouTube comments via yt-dlp with retry logic (3 attempts, exponential backoff).
 func FetchComments(ctx context.Context, videoID, browser string, maxCount int) ([]Comment, error) {
 	if maxCount <= 0 {
 		maxCount = 30
@@ -60,36 +89,43 @@ func FetchComments(ctx context.Context, videoID, browser string, maxCount int) (
 	}
 	args = append(args, "https://www.youtube.com/watch?v="+videoID)
 
-	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
-	out, err := cmd.Output()
+	var comments []Comment
+	err := retryWithBackoff(ctx, 3, 1*time.Second, func() error {
+		cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+		out, err := cmd.Output()
+		if err != nil {
+			return fmt.Errorf("yt-dlp comments: %w", err)
+		}
+
+		var info ytInfo
+		if err := json.Unmarshal(out, &info); err != nil {
+			return fmt.Errorf("parse comments: %w", err)
+		}
+
+		comments = make([]Comment, 0, len(info.Comments))
+		for _, c := range info.Comments {
+			var lc int64
+			if v, ok := c.LikeCount.(float64); ok {
+				lc = int64(v)
+			}
+			ts := ""
+			if c.Timestamp > 0 {
+				ts = time.Unix(c.Timestamp, 0).Format("02.01.2006")
+			}
+			comments = append(comments, Comment{
+				ID:         c.ID,
+				Author:     c.Author,
+				Text:       c.Text,
+				LikeCount:  lc,
+				IsPinned:   c.IsPinned,
+				ReplyCount: c.ReplyCount,
+				Timestamp:  ts,
+			})
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("yt-dlp comments: %w", err)
-	}
-
-	var info ytInfo
-	if err := json.Unmarshal(out, &info); err != nil {
-		return nil, fmt.Errorf("parse comments: %w", err)
-	}
-
-	comments := make([]Comment, 0, len(info.Comments))
-	for _, c := range info.Comments {
-		var lc int64
-		if v, ok := c.LikeCount.(float64); ok {
-			lc = int64(v)
-		}
-		ts := ""
-		if c.Timestamp > 0 {
-			ts = time.Unix(c.Timestamp, 0).Format("02.01.2006")
-		}
-		comments = append(comments, Comment{
-			ID:         c.ID,
-			Author:     c.Author,
-			Text:       c.Text,
-			LikeCount:  lc,
-			IsPinned:   c.IsPinned,
-			ReplyCount: c.ReplyCount,
-			Timestamp:  ts,
-		})
+		return nil, err
 	}
 	return comments, nil
 }
@@ -213,8 +249,10 @@ func SendLike(ctx context.Context, videoID, browser string, action LikeAction) e
 	case 200, 204:
 		return nil
 	case 401, 403:
-		return fmt.Errorf("не авторизован (код %d) — войдите в YouTube в браузере %s",
+		return fmt.Errorf("ошибка авторизации (HTTP %d): cookies устарели или недействительны. Войдите в YouTube в браузере %s и попробуйте снова",
 			resp.StatusCode, browser)
+	case 429:
+		return fmt.Errorf("слишком много запросов (rate limit, HTTP 429) — попробуйте позже")
 	default:
 		return fmt.Errorf("YouTube вернул код %d", resp.StatusCode)
 	}
@@ -232,16 +270,23 @@ func buildSAPISIDHASH(sapisid string) string {
 func extractCookies(ctx context.Context, browser string) (string, error) {
 	tmpFile := filepath.Join(os.TempDir(),
 		fmt.Sprintf("ytc-cookies-%d.txt", time.Now().UnixNano()))
-	cmd := exec.CommandContext(ctx, "yt-dlp",
-		"--cookies-from-browser", browser,
-		"--cookies", tmpFile,
-		"--skip-download", "--quiet",
-		"https://www.youtube.com",
-	)
-	if err := cmd.Run(); err != nil {
-		if _, statErr := os.Stat(tmpFile); statErr != nil {
-			return "", fmt.Errorf("yt-dlp cookies: %w", err)
+
+	err := retryWithBackoff(ctx, 3, 1*time.Second, func() error {
+		cmd := exec.CommandContext(ctx, "yt-dlp",
+			"--cookies-from-browser", browser,
+			"--cookies", tmpFile,
+			"--skip-download", "--quiet",
+			"https://www.youtube.com",
+		)
+		if err := cmd.Run(); err != nil {
+			if _, statErr := os.Stat(tmpFile); statErr != nil {
+				return fmt.Errorf("не удалось извлечь cookies из браузера %s: %w. Убедитесь, что вы вошли в YouTube в этом браузере", browser, err)
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
 	return tmpFile, nil
 }
