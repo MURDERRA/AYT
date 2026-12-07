@@ -292,6 +292,12 @@ func (m *model) initSettings() {
 			value: boolStr(m.cfg.AudioOnly, "да", "нет"),
 			toggle: func(cfg *config.Config) string {
 				cfg.AudioOnly = !cfg.AudioOnly
+				// Синхронизируем QualityIdx с AudioOnly
+				if cfg.AudioOnly {
+					cfg.QualityIdx = len(config.Qualities) - 1 // "Только аудио"
+				} else {
+					cfg.QualityIdx = 0 // "Авто (лучшее)"
+				}
 				_ = config.Save(cfg)
 				return boolStr(cfg.AudioOnly, "да", "нет")
 			},
@@ -856,6 +862,12 @@ func (m model) updateQuality(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "enter", " ":
 		m.cfg.QualityIdx = m.qualityCursor
+		// Синхронизируем AudioOnly с качеством "Только аудио" (индекс 7)
+		if m.qualityCursor == len(config.Qualities)-1 { // "Только аудио" — последний
+			m.cfg.AudioOnly = true
+		} else {
+			m.cfg.AudioOnly = false
+		}
 		_ = config.Save(m.cfg)
 		m.mode = m.prevMode
 
