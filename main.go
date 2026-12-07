@@ -1034,11 +1034,40 @@ func (m model) sidebarActivate() (tea.Model, tea.Cmd) {
 func (m model) updateSidebarContent(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 	tab := m.sidebar.activeTab
-	results := m.sidebar.results[tab]
 
-	// Для плейлистов: если открыт плейлист — работаем с его содержимым
-	if tab == tabPlaylists && m.sidebar.openPlaylist != nil {
-		results = m.sidebar.results[tab]
+	// Определяем источник данных для навигации в зависимости от вкладки и состояния
+	var dataLen int
+	var getResult func(int) search.Result
+	switch tab {
+	case tabPlaylists:
+		if m.sidebar.openPlaylist != nil {
+			// Внутри открытого плейлиста
+			dataLen = len(m.sidebar.results[tab])
+			getResult = func(i int) search.Result {
+				if i >= 0 && i < len(m.sidebar.results[tab]) {
+					return m.sidebar.results[tab][i]
+				}
+				return search.Result{}
+			}
+		} else {
+			// Список плейлистов
+			dataLen = len(m.sidebar.playlists)
+			getResult = func(i int) search.Result {
+				// Плейлисты не имеют thumbnail, возвращаем пустой Result
+				return search.Result{}
+			}
+		}
+	case tabSubscriptions:
+		dataLen = len(m.sidebar.subs)
+		getResult = func(i int) search.Result { return search.Result{} }
+	default:
+		dataLen = len(m.sidebar.results[tab])
+		getResult = func(i int) search.Result {
+			if i >= 0 && i < len(m.sidebar.results[tab]) {
+				return m.sidebar.results[tab][i]
+			}
+			return search.Result{}
+		}
 	}
 
 	switch msg.String() {
@@ -1060,30 +1089,33 @@ func (m model) updateSidebarContent(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "up", "k":
 		if m.sidebar.itemCursor > 0 {
 			m.sidebar.itemCursor--
-			if m.sidebar.itemCursor < len(results) {
-				cmds = append(cmds, m.cmdFetchThumbFor(results[m.sidebar.itemCursor]))
+			if r := getResult(m.sidebar.itemCursor); r.ID != "" {
+				cmds = append(cmds, m.cmdFetchThumbFor(r))
 			}
 		}
 	case "down", "j":
-		maxIdx := len(results) - 1
+		maxIdx := dataLen - 1
 		if m.sidebar.itemCursor < maxIdx {
 			m.sidebar.itemCursor++
-			if m.sidebar.itemCursor < len(results) {
-				cmds = append(cmds, m.cmdFetchThumbFor(results[m.sidebar.itemCursor]))
+			if r := getResult(m.sidebar.itemCursor); r.ID != "" {
+				cmds = append(cmds, m.cmdFetchThumbFor(r))
 			}
 		}
 	case "enter", " ", "p":
 		return m.sidebarActivate()
 	case "P":
-		if len(results) > m.sidebar.itemCursor {
-			urls := make([]string, 0, len(results)-m.sidebar.itemCursor)
-			for i := m.sidebar.itemCursor; i < len(results); i++ {
-				urls = append(urls, results[i].URL)
-			}
-			m.sidebar.visible = false
-			m.mode = m.prevMode
-			return m, func() tea.Msg {
-				return playlistExecMsg{urls: urls, quality: m.cfg.CurrentQuality()}
+		if tab == tabPlaylists && m.sidebar.openPlaylist != nil {
+			results := m.sidebar.results[tab]
+			if len(results) > m.sidebar.itemCursor {
+				urls := make([]string, 0, len(results)-m.sidebar.itemCursor)
+				for i := m.sidebar.itemCursor; i < len(results); i++ {
+					urls = append(urls, results[i].URL)
+				}
+				m.sidebar.visible = false
+				m.mode = m.prevMode
+				return m, func() tea.Msg {
+					return playlistExecMsg{urls: urls, quality: m.cfg.CurrentQuality()}
+				}
 			}
 		}
 	case "backspace":
