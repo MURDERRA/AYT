@@ -23,7 +23,8 @@ type Client struct {
 	reqID   atomic.Int64
 
 	eventMu       sync.Mutex
-	eventHandlers map[string][]chan interface{} // имя свойства -> список каналов для диспатча событий
+	eventHandlers map[string][]chan interface{} // имя свойства/события -> список каналов для диспатча
+	observeIDs    map[string]int64              // имя свойства -> id подписки (observe_property id)
 	eventWg       sync.WaitGroup                // для graceful shutdown горутины readEvents
 	eventStop     chan struct{}                 // сигнал остановки readEvents
 
@@ -44,6 +45,7 @@ func Open(sockPath string) (*Client, error) {
 		conn:             conn,
 		scanner:          scanner,
 		eventHandlers:    make(map[string][]chan interface{}),
+		observeIDs:       make(map[string]int64),
 		eventStop:        make(chan struct{}),
 		pendingResponses: make(map[int64]chan ipcResponse),
 	}
@@ -128,8 +130,9 @@ func (c *Client) readEvents() {
 		data := raw["data"]
 
 		// Для property-change событий используем имя свойства из поля "name"
-		// (например, {"event":"property-change","name":"file-loaded","data":true}
-		//  должен диспатчиться под ключом "file-loaded").
+		// (например, {"event":"property-change","name":"time-pos","data":12.5}
+		//  должен диспатчиться под ключом "time-pos").
+		// Прочие события ({"event":"file-loaded"}) диспатчатся под своим именем.
 		dispatchName := eventName
 		if eventName == "property-change" {
 			if propName, ok := raw["name"].(string); ok {
@@ -275,19 +278,23 @@ func (c *Client) Quit() {
 }
 
 // observeProperty подписывается на изменения свойства в mpv через observe_property.
+// Контракт mpv: ["observe_property", <id>, "<name>"], далее приходят события
+// {"event":"property-change","id":<id>,"name":"<name>","data":...}.
 // Создаёт канал с буфером 16 и регистрирует его в eventHandlers[name].
 // Возвращает канал для получения событий property-change.
 func (c *Client) observeProperty(name string) (chan interface{}, error) {
 	ch := make(chan interface{}, 16)
+	id := c.reqID.Add(1)
 
 	c.eventMu.Lock()
 	c.eventHandlers[name] = append(c.eventHandlers[name], ch)
+	c.observeIDs[name] = id
 	c.eventMu.Unlock()
 
-	_, err := c.command("observe_property", name)
-	if err != nil {
+	if _, err := c.command("observe_property", id, name); err != nil {
 		c.eventMu.Lock()
 		c.eventHandlers[name] = removeChannel(c.eventHandlers[name], ch)
+		delete(c.observeIDs, name)
 		c.eventMu.Unlock()
 		return nil, fmt.Errorf("observe_property %s: %w", name, err)
 	}
@@ -295,14 +302,38 @@ func (c *Client) observeProperty(name string) (chan interface{}, error) {
 }
 
 // UnobserveProperty отписывается от свойства через unobserve_property
+// (контракт mpv: ["unobserve_property", <id>] — только id, без имени)
 // и удаляет все зарегистрированные каналы для этого имени.
 func (c *Client) UnobserveProperty(name string) error {
 	c.eventMu.Lock()
 	delete(c.eventHandlers, name)
+	id, ok := c.observeIDs[name]
+	delete(c.observeIDs, name)
 	c.eventMu.Unlock()
 
-	_, err := c.command("unobserve_property", name)
+	if !ok {
+		return nil
+	}
+	_, err := c.command("unobserve_property", id)
 	return err
+}
+
+// subscribeEvent регистрирует канал для приёма асинхронных событий mpv
+// (например, {"event":"file-loaded"}). События приходят автоматически —
+// команда подписки не нужна. Возвращает канал и функцию отписки.
+func (c *Client) subscribeEvent(name string) (chan interface{}, func()) {
+	ch := make(chan interface{}, 16)
+
+	c.eventMu.Lock()
+	c.eventHandlers[name] = append(c.eventHandlers[name], ch)
+	c.eventMu.Unlock()
+
+	unsub := func() {
+		c.eventMu.Lock()
+		c.eventHandlers[name] = removeChannel(c.eventHandlers[name], ch)
+		c.eventMu.Unlock()
+	}
+	return ch, unsub
 }
 
 // WaitForProperty блокирует до получения события property-change для name
@@ -349,14 +380,11 @@ func (c *Client) ReloadWithStreams(videoURL, audioURL string) error {
 		}
 	}
 
-	// Subscribe to file-loaded event BEFORE loadfile to avoid race condition.
-	// Если подписка не удалась — используем старый sleep-based подход.
-	fileLoadedCh, obsErr := c.observeProperty("file-loaded")
-	defer func() {
-		if obsErr == nil {
-			_ = c.UnobserveProperty("file-loaded")
-		}
-	}()
+	// Подписываемся на событие file-loaded ДО loadfile, чтобы не пропустить его.
+	// file-loaded — это event mpv (MPV_EVENT_FILE_LOADED), а не observable property:
+	// JSON IPC шлёт {"event":"file-loaded"} автоматически, команда подписки не нужна.
+	fileLoadedCh, unsubFileLoaded := c.subscribeEvent("file-loaded")
+	defer unsubFileLoaded()
 
 	// Reload video with new direct URL.
 	if _, err := c.command("loadfile", videoURL, "replace"); err != nil {
@@ -373,30 +401,22 @@ func (c *Client) ReloadWithStreams(videoURL, audioURL string) error {
 
 	// Restore playback position if we had one.
 	if timePos > 0 {
-		if obsErr == nil {
-			// Ждём file-loaded: true (3с таймаут), затем фолбэк на poll duration (2с)
-			if err := c.waitForFileLoadedAndSeek(fileLoadedCh, timePos); err != nil {
-				// Non-fatal: position restore failed, video will play from start
-				fmt.Fprintf(os.Stderr, "ytc: time-pos restore failed (non-fatal): %v\n", err)
-			}
-		} else {
-			// Fallback: старый sleep-based подход при ошибке подписки
-			time.Sleep(300 * time.Millisecond)
-			if err := c.SetProperty("time-pos", timePos); err != nil {
-				// Non-fatal: position restore failed, video will play from start
-				fmt.Fprintf(os.Stderr, "ytc: time-pos restore failed (non-fatal): %v\n", err)
-			}
+		// Ждём событие file-loaded (3с таймаут), затем poll duration и seek.
+		if err := c.waitForFileLoadedAndSeek(fileLoadedCh, timePos); err != nil {
+			// Non-fatal: position restore failed, video will play from start
+			fmt.Fprintf(os.Stderr, "ytc: time-pos restore failed (non-fatal): %v\n", err)
 		}
 	}
 
 	return nil
 }
 
-// waitForFileLoadedAndSeek ждёт события file-loaded: true (таймаут 3с),
-// затем вызывает SetProperty("time-pos", pos). Если событие не пришло,
-// переходит на фолбэк: poll duration 20×100мс (макс. 2с).
+// waitForFileLoadedAndSeek ждёт событие file-loaded (таймаут 3с), затем
+// poll duration > 0 (макс. 1с) и вызывает SetProperty("time-pos", pos).
+// Если событие не пришло — фолбэк: poll duration 20×100мс (макс. 2с).
+// Сырое событие {"event":"file-loaded"} приходит с data == nil.
 func (c *Client) waitForFileLoadedAndSeek(ch chan interface{}, timePos float64) error {
-	// Phase 1: Ждём file-loaded: true в течение 3 секунд.
+	// Phase 1: Ждём событие file-loaded в течение 3 секунд.
 	timer := time.NewTimer(3 * time.Second)
 	defer timer.Stop()
 
@@ -404,19 +424,34 @@ func (c *Client) waitForFileLoadedAndSeek(ch chan interface{}, timePos float64) 
 	for !timedOut {
 		select {
 		case data := <-ch:
-			if loaded, ok := data.(bool); ok && loaded {
+			// data == nil — сырое событие file-loaded; bool — property-change.
+			loaded, ok := data.(bool)
+			if data == nil || (ok && loaded) {
+				// Событие file-loaded получено, но файл может быть ещё не готов к seek.
+				// Дополнительно ждём duration > 0 (макс. 1с).
+				for i := 0; i < 10; i++ {
+					dur, _ := c.GetFloat64("duration")
+					if dur > 0 {
+						fmt.Fprintf(os.Stderr, "ytc: file-loaded, duration=%v, seeking to %v\n", dur, timePos)
+						return c.SetProperty("time-pos", timePos)
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+				fmt.Fprintf(os.Stderr, "ytc: file-loaded, duration still 0, seeking anyway to %v\n", timePos)
 				return c.SetProperty("time-pos", timePos)
 			}
-			// file-loaded: false — продолжаем ждать true
+			// file-loaded: false — продолжаем ждать
 		case <-timer.C:
 			timedOut = true
 		}
 	}
 
 	// Phase 2: Фолбэк — poll duration (макс. 2 секунд).
+	fmt.Fprintf(os.Stderr, "ytc: file-loaded timeout, fallback poll duration\n")
 	for i := 0; i < 20; i++ {
 		dur, _ := c.GetFloat64("duration")
 		if dur > 0 {
+			fmt.Fprintf(os.Stderr, "ytc: fallback duration=%v, seeking to %v\n", dur, timePos)
 			return c.SetProperty("time-pos", timePos)
 		}
 		time.Sleep(100 * time.Millisecond)

@@ -14,6 +14,8 @@ import (
 
 // mockMPVServer implements a minimal mpv IPC test server.
 // It handles the JSON IPC protocol used by ReloadWithStreams.
+// Повторяет реальное поведение mpv: file-loaded — это событие (event),
+// set_property time-pos до готовности файла отвечает "property unavailable".
 type mockMPVServer struct {
 	conn     net.Conn
 	received []string // raw commands received
@@ -21,8 +23,12 @@ type mockMPVServer struct {
 	path     string   // current "path" value
 	duration float64  // current "duration" value (для poll-фолбэка)
 
-	fileLoadedDelay time.Duration // задержка перед отправкой события file-loaded после loadfile
+	fileLoadedDelay time.Duration // задержка до готовности нового файла после loadfile
+	sendFileEvent   bool          // слать ли событие {"event":"file-loaded"} по готовности
 
+	fileReady bool // новый файл готов к seek (длительность/time-pos доступны)
+
+	stateMu  sync.Mutex // защита fileReady/timePos между горутинами mock
 	once     sync.Once
 	writer   *bufio.Writer // для отправки событий из горутин
 	writerMu sync.Mutex    // защита записи в writer
@@ -38,9 +44,10 @@ func newMockMPVServer(t *testing.T, sockPath string) *mockMPVServer {
 	}
 
 	s := &mockMPVServer{
-		timePos:  120.5, // 2 minutes into playback
-		path:     "https://youtube.com/watch?v=test123",
-		duration: 450.0, // 7.5 minutes duration
+		timePos:   120.5, // 2 minutes into playback
+		path:      "https://youtube.com/watch?v=test123",
+		duration:  450.0, // 7.5 minutes duration
+		fileReady: true,  // файл уже загружен до первого loadfile
 	}
 
 	go func() {
@@ -82,17 +89,28 @@ func newMockMPVServer(t *testing.T, sockPath string) *mockMPVServer {
 
 			cmd0, _ := cmd[0].(string)
 
+			s.stateMu.Lock()
+			fileReady := s.fileReady
+			timePosVal := s.timePos
+			pathVal := s.path
+			durationVal := s.duration
+			s.stateMu.Unlock()
+
 			switch cmd0 {
 			case "get_property":
 				if len(cmd) > 1 {
 					prop, _ := cmd[1].(string)
 					switch prop {
 					case "time-pos":
-						resp["data"] = s.timePos
+						resp["data"] = timePosVal
 					case "path":
-						resp["data"] = s.path
+						resp["data"] = pathVal
 					case "duration":
-						resp["data"] = s.duration
+						if fileReady {
+							resp["data"] = durationVal
+						} else {
+							resp["error"] = "property unavailable"
+						}
 					case "pid":
 						resp["data"] = float64(12345)
 					default:
@@ -103,25 +121,56 @@ func newMockMPVServer(t *testing.T, sockPath string) *mockMPVServer {
 				if len(cmd) > 1 {
 					prop, _ := cmd[1].(string)
 					if prop == "time-pos" {
-						if len(cmd) > 2 {
-							switch v := cmd[2].(type) {
-							case float64:
+						// Реальный mpv: пока новый файл не загружен, time-pos недоступен.
+						if !fileReady {
+							resp["error"] = "property unavailable"
+						} else if len(cmd) > 2 {
+							if v, ok := cmd[2].(float64); ok {
+								s.stateMu.Lock()
 								s.timePos = v
+								s.stateMu.Unlock()
 							}
 						}
 					}
 				}
-			case "observe_property", "unobserve_property":
-				// Accept observe/unobserve commands
+			case "observe_property":
+				// Реальный контракт mpv: ["observe_property", <id>, "<name>"].
+				if len(cmd) != 3 {
+					resp["error"] = "invalid parameter"
+				} else if _, ok := cmd[1].(float64); !ok {
+					resp["error"] = "invalid parameter"
+				}
+			case "unobserve_property":
+				// Реальный контракт mpv: ["unobserve_property", <id>].
+				if len(cmd) != 2 {
+					resp["error"] = "invalid parameter"
+				} else if _, ok := cmd[1].(float64); !ok {
+					resp["error"] = "invalid parameter"
+				}
+			case "loadfile":
+				// Новый файл: time-pos/duration недоступны до готовности.
+				s.stateMu.Lock()
+				s.fileReady = false
+				s.timePos = 0
+				delay := s.fileLoadedDelay
+				sendEvent := s.sendFileEvent
+				s.stateMu.Unlock()
+				if sendEvent {
+					// Готовность наступит через delay; событие file-loaded шлём по готовности.
+					go s.finishFileLoad(delay)
+				} else {
+					// Файл готов сразу (фолбэк-тест без события).
+					s.stateMu.Lock()
+					s.fileReady = true
+					s.stateMu.Unlock()
+				}
+			case "audio-add":
+				// Accept audio track addition.
 			case "command":
 				if len(cmd) > 1 {
 					subcmd, _ := cmd[1].(string)
 					if subcmd == "loadfile" || subcmd == "audio-add" {
 						// Accept the reload / audio track addition
-						if subcmd == "loadfile" && s.fileLoadedDelay > 0 {
-							// Эмулируем событие file-loaded после задержки
-							go s.sendFileLoadedEvent()
-						}
 					}
 				}
 			case "quit":
@@ -138,14 +187,17 @@ func newMockMPVServer(t *testing.T, sockPath string) *mockMPVServer {
 	return s
 }
 
-// sendFileLoadedEvent отправляет асинхронное событие property-change file-loaded: true
-// после задержки fileLoadedDelay.
-func (s *mockMPVServer) sendFileLoadedEvent() {
-	time.Sleep(s.fileLoadedDelay)
+// finishFileLoad помечает файл готовым через delay и шлёт асинхронное
+// событие {"event":"file-loaded"} — так же, как реальный mpv (MPV_EVENT_FILE_LOADED).
+func (s *mockMPVServer) finishFileLoad(delay time.Duration) {
+	time.Sleep(delay)
+
+	s.stateMu.Lock()
+	s.fileReady = true
+	s.stateMu.Unlock()
+
 	event := map[string]interface{}{
-		"event": "property-change",
-		"name":  "file-loaded",
-		"data":  true,
+		"event": "file-loaded",
 	}
 	data, _ := json.Marshal(event)
 	data = append(data, '\n')
@@ -169,7 +221,8 @@ func TestReloadWithStreamsPreservesTimePos(t *testing.T) {
 	defer os.Remove(sockPath)
 
 	server := newMockMPVServer(t, sockPath)
-	server.fileLoadedDelay = 50 * time.Millisecond //	file-loaded приходит быстро
+	server.fileLoadedDelay = 50 * time.Millisecond // файл готов через 50мс
+	server.sendFileEvent = true                    // шлём событие {"event":"file-loaded"}
 	defer server.close()
 
 	cl, err := Open(sockPath)
@@ -249,7 +302,8 @@ func TestReloadWithStreamsWithZeroTimePos(t *testing.T) {
 	}
 }
 
-// TestObserveProperty проверяет observeProperty / UnobserveProperty API.
+// TestObserveProperty проверяет observeProperty / UnobserveProperty API
+// (контракт mpv: ["observe_property", <id>, "<name>"]).
 func TestObserveProperty(t *testing.T) {
 	sockPath := filepath.Join(os.TempDir(), "ytc-test-observe.sock")
 	defer os.Remove(sockPath)
@@ -263,19 +317,42 @@ func TestObserveProperty(t *testing.T) {
 	}
 	defer cl.Close()
 
-	// Подписываемся на file-loaded
-	ch, err := cl.observeProperty("file-loaded")
+	// Подписываемся на реальное свойство (file-loaded — событие, не property)
+	ch, err := cl.observeProperty("pause")
 	if err != nil {
 		t.Fatalf("observeProperty failed: %v", err)
+	}
+
+	// Проверяем, что observe_property ушёл с numeric id (контракт mpv)
+	observed := false
+	for _, line := range server.received {
+		if strings.Contains(line, `"observe_property"`) {
+			observed = true
+			var req struct {
+				Command []interface{} `json:"command"`
+			}
+			if err := json.Unmarshal([]byte(line), &req); err != nil {
+				t.Fatalf("bad observe_property request: %s", line)
+			}
+			if len(req.Command) != 3 {
+				t.Fatalf("observe_property must have [cmd, id, name], got: %s", line)
+			}
+			if _, ok := req.Command[1].(float64); !ok {
+				t.Fatalf("observe_property id must be numeric, got: %s", line)
+			}
+		}
+	}
+	if !observed {
+		t.Fatalf("observe_property command not sent, got: %v", server.received)
 	}
 
 	// Небольшая пауза для установки readEvents
 	time.Sleep(50 * time.Millisecond)
 
-	// Отправляем событие file-loaded из mock
+	// Отправляем событие property-change из mock
 	event := map[string]interface{}{
 		"event": "property-change",
-		"name":  "file-loaded",
+		"name":  "pause",
 		"data":  true,
 	}
 	eventData, _ := json.Marshal(event)
@@ -293,18 +370,38 @@ func TestObserveProperty(t *testing.T) {
 			t.Fatalf("expected true, got %v (%T)", data, data)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for file-loaded event")
+		t.Fatalf("timed out waiting for pause property-change event")
 	}
 
 	// Отписываемся
-	if err := cl.UnobserveProperty("file-loaded"); err != nil {
+	if err := cl.UnobserveProperty("pause"); err != nil {
 		t.Fatalf("UnobserveProperty failed: %v", err)
+	}
+
+	// Проверяем, что unobserve_property ушёл только с id (без имени)
+	unobserved := false
+	for _, line := range server.received {
+		if strings.Contains(line, `"unobserve_property"`) {
+			unobserved = true
+			var req struct {
+				Command []interface{} `json:"command"`
+			}
+			if err := json.Unmarshal([]byte(line), &req); err != nil {
+				t.Fatalf("bad unobserve_property request: %s", line)
+			}
+			if len(req.Command) != 2 {
+				t.Fatalf("unobserve_property must have [cmd, id], got: %s", line)
+			}
+		}
+	}
+	if !unobserved {
+		t.Fatalf("unobserve_property command not sent, got: %v", server.received)
 	}
 
 	// Отправляем ещё одно событие — оно не должно приходить (канал больше не подписан)
 	event2 := map[string]interface{}{
 		"event": "property-change",
-		"name":  "file-loaded",
+		"name":  "pause",
 		"data":  false,
 	}
 	eventData2, _ := json.Marshal(event2)
@@ -323,6 +420,31 @@ func TestObserveProperty(t *testing.T) {
 	}
 }
 
+// TestObservePropertyRejectsMalformedCommands проверяет, что mock (контракт mpv)
+// отклоняет observe/unobserve без numeric id — защита от регрессии.
+func TestObservePropertyRejectsMalformedCommands(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "ytc-test-observe-bad.sock")
+	defer os.Remove(sockPath)
+
+	server := newMockMPVServer(t, sockPath)
+	defer server.close()
+
+	cl, err := Open(sockPath)
+	if err != nil {
+		t.Fatalf("failed to open IPC client: %v", err)
+	}
+	defer cl.Close()
+
+	// Старый сломанный формат: ["observe_property", name] — без id
+	if _, err := cl.command("observe_property", "pause"); err == nil {
+		t.Fatalf("expected error for observe_property without numeric id")
+	}
+	// Старый сломанный формат unobserve: ["unobserve_property", name]
+	if _, err := cl.command("unobserve_property", "pause"); err == nil {
+		t.Fatalf("expected error for unobserve_property without numeric id")
+	}
+}
+
 // TestReloadWithStreamsWaitsForFileLoaded проверяет, что seek происходит ПОСЛЕ
 // события file-loaded, а не сразу после loadfile.
 func TestReloadWithStreamsWaitsForFileLoaded(t *testing.T) {
@@ -331,6 +453,7 @@ func TestReloadWithStreamsWaitsForFileLoaded(t *testing.T) {
 
 	server := newMockMPVServer(t, sockPath)
 	server.fileLoadedDelay = 100 * time.Millisecond // задержка перед file-loaded
+	server.sendFileEvent = true                     // шлём событие {"event":"file-loaded"}
 	defer server.close()
 
 	cl, err := Open(sockPath)
