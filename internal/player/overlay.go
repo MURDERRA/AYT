@@ -1,7 +1,6 @@
 package player
 
 import (
-	"fmt"
 	"os/exec"
 	"path/filepath"
 
@@ -16,25 +15,18 @@ func NewMPVOverlayCmd(video search.Result, cfg *config.Config) *exec.Cmd {
 	if video.VideoStream == "" {
 		return nil
 	}
-	args := []string{
-		fmt.Sprintf("--title=%s", video.Title),
-		"--really-quiet",
-		"--input-ipc-server=" + MPVSockPath(),
-		// Логи mpv пишем в папку logs/
-		"--log-file=" + filepath.Join("logs", "mpv.log"),
-		// Явно отключаем terminal input/output — терминал остаётся за TUI
-		"--input-terminal=no",
-		"--terminal=no",
-	}
-	if cfg.AudioOnly {
-		args = append(args, "--no-video")
-	}
-	// Не используем --vo=tct/kitty — mpv открывает своё окно (X11/Wayland)
-	if video.AudioStream != "" {
-		args = append(args, "--audio-file="+video.AudioStream)
-	}
-	args = append(args, cfg.MPVArgs...)
-	args = append(args, video.VideoStream)
+	args := buildMPVArgs(MPVArgsOptions{
+		Title:         video.Title,
+		VideoURL:      video.VideoStream,
+		AudioURL:      video.AudioStream,
+		AudioOnly:     cfg.AudioOnly,
+		WindowMode:    cfg.WindowMode,
+		MPVArgs:       cfg.MPVArgs,
+		IPCServer:     MPVSockPath(),
+		LogFile:       filepath.Join("logs", "mpv.log"),
+		InputTerminal: true,
+		Terminal:      true,
+	})
 	return exec.Command("mpv", args...)
 }
 
@@ -44,23 +36,19 @@ func PlaylistOverlayCmd(cfg *config.Config, quality config.Quality, urls []strin
 	if cfg.AudioOnly {
 		format = "bestaudio[ext=m4a]/bestaudio/best"
 	}
-	args := []string{
-		"--really-quiet",
-		"--ytdl",
-		"--ytdl-format=" + format,
-		"--input-ipc-server=" + MPVSockPath(),
-		// Логи mpv пишем в папку logs/
-		"--log-file=" + filepath.Join("logs", "mpv.log"),
-		"--input-terminal=no",
-		"--terminal=no",
-	}
-	if cfg.AudioOnly {
-		args = append(args, "--no-video")
-	}
-	if cfg.Browser != "" {
-		args = append(args, "--ytdl-raw-options-append=cookies-from-browser="+cfg.Browser)
-	}
-	args = append(args, cfg.MPVArgs...)
-	args = append(args, urls...)
+	args := buildMPVArgs(MPVArgsOptions{
+		Title:         "Плейлист",
+		URLs:          urls,
+		Format:        format,
+		UseYTDL:       true,
+		AudioOnly:     cfg.AudioOnly,
+		WindowMode:    cfg.WindowMode,
+		Browser:       cfg.Browser,
+		MPVArgs:       cfg.MPVArgs,
+		IPCServer:     MPVSockPath(),
+		LogFile:       filepath.Join("logs", "mpv.log"),
+		InputTerminal: true,
+		Terminal:      true,
+	})
 	return exec.Command("mpv", args...)
 }
