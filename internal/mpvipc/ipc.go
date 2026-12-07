@@ -4,6 +4,7 @@ package mpvipc
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -20,9 +21,18 @@ type Client struct {
 	conn    net.Conn
 	scanner *bufio.Scanner
 	reqID   atomic.Int64
+
+	eventMu       sync.Mutex
+	eventHandlers map[string][]chan interface{} // имя свойства -> список каналов для диспатча событий
+	eventWg       sync.WaitGroup                // для graceful shutdown горутины readEvents
+	eventStop     chan struct{}                 // сигнал остановки readEvents
+
+	pendingMu        sync.Mutex
+	pendingResponses map[int64]chan ipcResponse // request_id -> канал для ответа на команду
 }
 
 // Open connects to the mpv IPC socket created with --input-ipc-server=PATH.
+// Запускает горутину readEvents для приёма и диспатча асинхронных событий mpv.
 func Open(sockPath string) (*Client, error) {
 	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
 	if err != nil {
@@ -30,7 +40,16 @@ func Open(sockPath string) (*Client, error) {
 	}
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 64*1024), 64*1024)
-	return &Client{conn: conn, scanner: scanner}, nil
+	c := &Client{
+		conn:             conn,
+		scanner:          scanner,
+		eventHandlers:    make(map[string][]chan interface{}),
+		eventStop:        make(chan struct{}),
+		pendingResponses: make(map[int64]chan ipcResponse),
+	}
+	c.eventWg.Add(1)
+	go c.readEvents()
+	return c, nil
 }
 
 // TryOpen connects to the socket, returning nil on failure.
@@ -40,9 +59,88 @@ func TryOpen(sockPath string) *Client {
 }
 
 // Close closes the connection.
+// Останавливает горутину readEvents перед закрытием соединения.
 func (c *Client) Close() {
 	if c.conn != nil {
+		close(c.eventStop)
+		c.eventWg.Wait()
 		c.conn.Close()
+	}
+}
+
+// readEvents читает строки из IPC-сокета и диспатчит асинхронные события mpv.
+// Строки с request_id (ответы на command()) пропускаются — они обрабатываются в command().
+// События (без request_id, с полем "event") диспатчатся в зарегистрированные каналы.
+func (c *Client) readEvents() {
+	defer c.eventWg.Done()
+
+	for {
+		select {
+		case <-c.eventStop:
+			return
+		default:
+		}
+
+		if !c.scanner.Scan() {
+			return
+		}
+
+		line := string(bytes.TrimSpace(c.scanner.Bytes()))
+		if line == "" {
+			continue
+		}
+
+		var raw map[string]interface{}
+		if err := json.Unmarshal([]byte(line), &raw); err != nil {
+			continue
+		}
+
+		// Если есть request_id — это ответ на команду, отправляем в pending channel
+		if reqID, ok := raw["request_id"].(float64); ok {
+			c.pendingMu.Lock()
+			ch, exists := c.pendingResponses[int64(reqID)]
+			if exists {
+				delete(c.pendingResponses, int64(reqID))
+			}
+			c.pendingMu.Unlock()
+
+			if exists {
+				var resp ipcResponse
+				if err := json.Unmarshal([]byte(line), &resp); err == nil {
+					select {
+					case ch <- resp:
+					default:
+						// Канал полон или уже не ждёт — игнорируем
+					}
+				}
+			}
+			continue
+		}
+
+		// Если есть поле event — это асинхронное событие mpv.
+		eventName, _ := raw["event"].(string)
+		if eventName == "" {
+			continue
+		}
+
+		data := raw["data"]
+		c.dispatchEvent(eventName, data)
+	}
+}
+
+// dispatchEvent отправляет данные в все зарегистрированные каналы для данного свойства.
+// Отправка неблокирующая — если канал переполнен, событие пропускается.
+func (c *Client) dispatchEvent(name string, data interface{}) {
+	c.eventMu.Lock()
+	channels := c.eventHandlers[name]
+	c.eventMu.Unlock()
+
+	for _, ch := range channels {
+		select {
+		case ch <- data:
+		default:
+			// Канал полон — пропускаем событие, не блокируем readEvents.
+		}
 	}
 }
 
@@ -57,8 +155,8 @@ type ipcResponse struct {
 	RequestID int64       `json:"request_id"`
 }
 
-// command sends a JSON command and reads the matching response line.
-// mpv writes one JSON object per line; unrelated events are skipped.
+// command sends a JSON command and waits for the matching response.
+// Ответ приходит через pendingResponses канал, который заполняет readEvents().
 func (c *Client) command(args ...interface{}) (interface{}, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -67,29 +165,33 @@ func (c *Client) command(args ...interface{}) (interface{}, error) {
 	data, _ := json.Marshal(ipcRequest{Command: args, RequestID: id})
 	data = append(data, '\n')
 
+	respCh := make(chan ipcResponse, 1)
+
+	c.pendingMu.Lock()
+	c.pendingResponses[id] = respCh
+	c.pendingMu.Unlock()
+
+	// Удаляем pending запись при выходе, чтобы не течь памятью
+	defer func() {
+		c.pendingMu.Lock()
+		delete(c.pendingResponses, id)
+		c.pendingMu.Unlock()
+	}()
+
 	c.conn.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := c.conn.Write(data); err != nil {
 		return nil, fmt.Errorf("ipc write: %w", err)
 	}
 
-	for c.scanner.Scan() {
-		c.conn.SetDeadline(time.Now().Add(5 * time.Second))
-		var resp ipcResponse
-		if json.Unmarshal(c.scanner.Bytes(), &resp) != nil {
-			continue
-		}
-		if resp.RequestID != id {
-			continue
-		}
+	select {
+	case resp := <-respCh:
 		if resp.Error != "" && resp.Error != "success" {
 			return nil, fmt.Errorf("mpv: %s", resp.Error)
 		}
 		return resp.Data, nil
+	case <-time.After(5 * time.Second):
+		return nil, fmt.Errorf("ipc: timeout waiting for response")
 	}
-	if err := c.scanner.Err(); err != nil {
-		return nil, fmt.Errorf("ipc scan: %w", err)
-	}
-	return nil, fmt.Errorf("ipc: connection closed")
 }
 
 // GetProperty returns the value of an mpv property.
