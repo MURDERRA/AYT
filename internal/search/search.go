@@ -4,13 +4,43 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 )
+
+// SearchError — типизированная ошибка поиска для лучшего handling.
+type SearchError struct {
+	Op        string // операция: "search", "stream", "raw"
+	Query     string // запрос/URL
+	Err       error  // базовая ошибка
+	Retriable bool   // можно ли повторить
+}
+
+func (e *SearchError) Error() string {
+	if e.Query != "" {
+		return fmt.Sprintf("search: %s %q: %v", e.Op, e.Query, e.Err)
+	}
+	return fmt.Sprintf("search: %s: %v", e.Op, e.Err)
+}
+
+func (e *SearchError) Unwrap() error {
+	return e.Err
+}
+
+func (e *SearchError) Is(target error) bool {
+	var se *SearchError
+	return errors.As(target, &se)
+}
+
+// ErrContextCanceled — ошибка отмены контекста.
+var ErrContextCanceled = errors.New("context canceled")
+
+// ErrNoResults — нет результатов (не ошибка, но информативный сигнал).
+var ErrNoResults = errors.New("no results")
 
 // Result — одно видео из поиска или плейлиста.
 type Result struct {
@@ -80,7 +110,15 @@ func Search(ctx context.Context, query string, maxResults int, cookiesFile strin
 		)
 	}
 
-	return runYtdlp(ctx, args)
+	results, err := runYtdlp(ctx, args)
+	if err != nil {
+		var se *SearchError
+		if errors.As(err, &se) {
+			se.Op = "search"
+			se.Query = query
+		}
+	}
+	return results, err
 }
 
 // SearchRaw fetches a direct URL (playlist, feed, channel) without ytsearch prefix.
@@ -102,7 +140,16 @@ func SearchRaw(ctx context.Context, url string, maxResults int, cookiesFile stri
 		args = append(args, "--cookies-from-browser", browser)
 	}
 	args = append(args, url)
-	return runYtdlp(ctx, args)
+
+	results, err := runYtdlp(ctx, args)
+	if err != nil {
+		var se *SearchError
+		if errors.As(err, &se) {
+			se.Op = "raw"
+			se.Query = url
+		}
+	}
+	return results, err
 }
 
 // StreamURL разрешает прямой URL потока для воспроизведения через mpv.
@@ -135,14 +182,17 @@ func StreamURLWithFormat(ctx context.Context, videoURL string, format string, co
 
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	if err := redirectYtdlpStderr(cmd); err != nil {
-		return "", "", fmt.Errorf("yt-dlp log redirect: %w", err)
+		return "", "", &SearchError{Op: "stream", Query: videoURL, Err: fmt.Errorf("yt-dlp log redirect: %w", err)}
 	}
 	out, err := cmd.Output()
 	if err != nil {
-		return "", "", fmt.Errorf("yt-dlp: %w", err)
+		return "", "", &SearchError{Op: "stream", Query: videoURL, Err: fmt.Errorf("yt-dlp: %w", err), Retriable: isRetriableError(err)}
 	}
 
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		return "", "", &SearchError{Op: "stream", Query: videoURL, Err: ErrNoResults}
+	}
 	videoStream := lines[0]
 	audioStream := ""
 	if len(lines) > 1 {
@@ -153,30 +203,32 @@ func StreamURLWithFormat(ctx context.Context, videoURL string, format string, co
 
 // ── internal ──────────────────────────────────────────────────────────────────
 
+// ytdlpEntry — raw JSON from yt-dlp --print format.
+// Uses proper types where possible; duration/view_count/like_count can be int or float from JSON.
 type ytdlpEntry struct {
-	ID          string      `json:"id"`
-	Title       string      `json:"title"`
-	Channel     string      `json:"channel"`
-	Duration    interface{} `json:"duration"`
-	ViewCount   interface{} `json:"view_count"`
-	LikeCount   interface{} `json:"like_count"`
-	Description string      `json:"description"`
-	Thumbnail   string      `json:"thumbnail"`
-	IsLive      interface{} `json:"is_live"`
-	WebpageURL  string      `json:"webpage_url"` // URL страницы (плейлист, канал, видео)
+	ID          string  `json:"id"`
+	Title       string  `json:"title"`
+	Channel     string  `json:"channel"`
+	Duration    float64 `json:"duration"`
+	ViewCount   float64 `json:"view_count"`
+	LikeCount   float64 `json:"like_count"`
+	Description string  `json:"description"`
+	Thumbnail   string  `json:"thumbnail"`
+	IsLive      bool    `json:"is_live"`
+	WebpageURL  string  `json:"webpage_url"` // URL страницы (плейлист, канал, видео)
 }
 
 func runYtdlp(ctx context.Context, args []string) ([]Result, error) {
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	if err := redirectYtdlpStderr(cmd); err != nil {
-		return nil, fmt.Errorf("yt-dlp log redirect: %w", err)
+		return nil, &SearchError{Op: "run", Err: fmt.Errorf("yt-dlp log redirect: %w", err)}
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return nil, &SearchError{Op: "run", Err: err}
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("yt-dlp start: %w", err)
+		return nil, &SearchError{Op: "run", Err: fmt.Errorf("yt-dlp start: %w", err)}
 	}
 
 	var results []Result
@@ -184,12 +236,21 @@ func runYtdlp(ctx context.Context, args []string) ([]Result, error) {
 	scanner.Buffer(make([]byte, 256*1024), 256*1024)
 
 	for scanner.Scan() {
+		select {
+		case <-ctx.Done():
+			_ = cmd.Wait()
+			return nil, &SearchError{Op: "run", Err: ErrContextCanceled, Retriable: false}
+		default:
+		}
+
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || line == "NA" || line == "null" {
 			continue
 		}
 		var e ytdlpEntry
 		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			// Log parse error but continue - some entries may be malformed
+			fmt.Fprintf(os.Stderr, "ytc: yt-dlp JSON parse error: %v (line: %s)\n", err, line)
 			continue
 		}
 		if e.ID == "" {
@@ -216,39 +277,58 @@ func runYtdlp(ctx context.Context, args []string) ([]Result, error) {
 			Channel:      e.Channel,
 			Description:  e.Description,
 			ThumbnailURL: thumb,
-		}
-		r.Duration = anyToInt(e.Duration)
-		r.ViewCount = int64(anyToInt(e.ViewCount))
-		r.LikeCount = int64(anyToInt(e.LikeCount))
-		if b, ok := e.IsLive.(bool); ok {
-			r.IsLive = b
+			Duration:     int(e.Duration),
+			ViewCount:    int64(e.ViewCount),
+			LikeCount:    int64(e.LikeCount),
+			IsLive:       e.IsLive,
 		}
 		results = append(results, r)
 	}
 
-	_ = cmd.Wait()
+	if err := scanner.Err(); err != nil {
+		_ = cmd.Wait()
+		return nil, &SearchError{Op: "run", Err: fmt.Errorf("scanner error: %w", err)}
+	}
 
-	if len(results) == 0 && ctx.Err() != nil {
-		return nil, ctx.Err()
+	if err := cmd.Wait(); err != nil {
+		// yt-dlp returns non-zero on some errors (geo-block, private, etc.)
+		// but may still have produced valid results
+		if len(results) == 0 {
+			return nil, &SearchError{Op: "run", Err: fmt.Errorf("yt-dlp exited: %w", err), Retriable: isRetriableError(err)}
+		}
+		// Log but don't fail if we got results
+		fmt.Fprintf(os.Stderr, "ytc: yt-dlp exited with error but got %d results: %v\n", len(results), err)
+	}
+
+	if len(results) == 0 {
+		if ctx.Err() != nil {
+			return nil, &SearchError{Op: "run", Err: ErrContextCanceled, Retriable: false}
+		}
+		return nil, &SearchError{Op: "run", Err: ErrNoResults}
 	}
 	return results, nil
+}
+
+// isRetriableError checks if an error is likely transient (network, rate limit).
+func isRetriableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errStr := strings.ToLower(err.Error())
+	return strings.Contains(errStr, "timeout") ||
+		strings.Contains(errStr, "connection") ||
+		strings.Contains(errStr, "network") ||
+		strings.Contains(errStr, "rate limit") ||
+		strings.Contains(errStr, "429") ||
+		strings.Contains(errStr, "503") ||
+		strings.Contains(errStr, "502") ||
+		strings.Contains(errStr, "504")
 }
 
 func isURL(s string) bool {
 	return strings.HasPrefix(s, "http://") ||
 		strings.HasPrefix(s, "https://") ||
 		strings.HasPrefix(s, "youtu.be/")
-}
-
-func anyToInt(v interface{}) int {
-	switch val := v.(type) {
-	case float64:
-		return int(val)
-	case string:
-		n, _ := strconv.Atoi(val)
-		return n
-	}
-	return 0
 }
 
 // redirectYtdlpStderr перенаправляет stderr yt-dlp в файл logs/yt-dlp.log
