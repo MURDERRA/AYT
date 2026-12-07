@@ -63,6 +63,8 @@ func TryOpen(sockPath string) *Client {
 func (c *Client) Close() {
 	if c.conn != nil {
 		close(c.eventStop)
+		// Сбрасываем дедлайн чтения, чтобы разблокировать scanner.Scan() в readEvents()
+		_ = c.conn.SetReadDeadline(time.Now())
 		c.eventWg.Wait()
 		c.conn.Close()
 	}
@@ -124,7 +126,18 @@ func (c *Client) readEvents() {
 		}
 
 		data := raw["data"]
-		c.dispatchEvent(eventName, data)
+
+		// Для property-change событий используем имя свойства из поля "name"
+		// (например, {"event":"property-change","name":"file-loaded","data":true}
+		//  должен диспатчиться под ключом "file-loaded").
+		dispatchName := eventName
+		if eventName == "property-change" {
+			if propName, ok := raw["name"].(string); ok {
+				dispatchName = propName
+			}
+		}
+
+		c.dispatchEvent(dispatchName, data)
 	}
 }
 

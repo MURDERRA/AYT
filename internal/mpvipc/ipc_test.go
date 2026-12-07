@@ -248,3 +248,175 @@ func TestReloadWithStreamsWithZeroTimePos(t *testing.T) {
 		t.Fatalf("expected audio-add command, got: %s", received)
 	}
 }
+
+// TestObserveProperty проверяет observeProperty / UnobserveProperty API.
+func TestObserveProperty(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "ytc-test-observe.sock")
+	defer os.Remove(sockPath)
+
+	server := newMockMPVServer(t, sockPath)
+	defer server.close()
+
+	cl, err := Open(sockPath)
+	if err != nil {
+		t.Fatalf("failed to open IPC client: %v", err)
+	}
+	defer cl.Close()
+
+	// Подписываемся на file-loaded
+	ch, err := cl.observeProperty("file-loaded")
+	if err != nil {
+		t.Fatalf("observeProperty failed: %v", err)
+	}
+
+	// Небольшая пауза для установки readEvents
+	time.Sleep(50 * time.Millisecond)
+
+	// Отправляем событие file-loaded из mock
+	event := map[string]interface{}{
+		"event": "property-change",
+		"name":  "file-loaded",
+		"data":  true,
+	}
+	eventData, _ := json.Marshal(event)
+	eventData = append(eventData, '\n')
+
+	server.writerMu.Lock()
+	server.writer.Write(eventData)
+	server.writer.Flush()
+	server.writerMu.Unlock()
+
+	// Проверяем, что событие пришло в канал
+	select {
+	case data := <-ch:
+		if loaded, ok := data.(bool); !ok || !loaded {
+			t.Fatalf("expected true, got %v (%T)", data, data)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for file-loaded event")
+	}
+
+	// Отписываемся
+	if err := cl.UnobserveProperty("file-loaded"); err != nil {
+		t.Fatalf("UnobserveProperty failed: %v", err)
+	}
+
+	// Отправляем ещё одно событие — оно не должно приходить (канал больше не подписан)
+	event2 := map[string]interface{}{
+		"event": "property-change",
+		"name":  "file-loaded",
+		"data":  false,
+	}
+	eventData2, _ := json.Marshal(event2)
+	eventData2 = append(eventData2, '\n')
+
+	server.writerMu.Lock()
+	server.writer.Write(eventData2)
+	server.writer.Flush()
+	server.writerMu.Unlock()
+
+	select {
+	case data := <-ch:
+		t.Fatalf("expected no events after unsubscribe, got %v", data)
+	case <-time.After(200 * time.Millisecond):
+		// Ожидаемо: событие не пришло
+	}
+}
+
+// TestReloadWithStreamsWaitsForFileLoaded проверяет, что seek происходит ПОСЛЕ
+// события file-loaded, а не сразу после loadfile.
+func TestReloadWithStreamsWaitsForFileLoaded(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "ytc-test-wait-fileloaded.sock")
+	defer os.Remove(sockPath)
+
+	server := newMockMPVServer(t, sockPath)
+	server.fileLoadedDelay = 100 * time.Millisecond // задержка перед file-loaded
+	defer server.close()
+
+	cl, err := Open(sockPath)
+	if err != nil {
+		t.Fatalf("failed to open IPC client: %v", err)
+	}
+	defer cl.Close()
+
+	timePos, _ := cl.GetFloat64("time-pos")
+	if timePos != 120.5 {
+		t.Fatalf("expected initial time-pos=120.5, got %v", timePos)
+	}
+
+	newVideoURL := "https://rr1---sn-test.googlevideo.com/videoplayback?itag=398"
+	newAudioURL := "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140"
+	err = cl.ReloadWithStreams(newVideoURL, newAudioURL)
+	if err != nil {
+		t.Fatalf("ReloadWithStreams failed: %v", err)
+	}
+
+	received := strings.Join(server.received, "|")
+
+	// Проверяем порядок: loadfile ДО set_property time-pos
+	loadfileIdx := strings.Index(received, `"loadfile"`)
+	setPropIdx := strings.Index(received, `"set_property","time-pos"`)
+	if loadfileIdx < 0 {
+		t.Fatalf("expected loadfile command, got: %s", received)
+	}
+	if setPropIdx < 0 {
+		t.Fatalf("expected set_property time-pos command, got: %s", received)
+	}
+	if loadfileIdx > setPropIdx {
+		t.Fatalf("expected loadfile BEFORE set_property time-pos, got: %s", received)
+	}
+
+	// Проверяем, что time-pos восстановлен
+	after, _ := cl.GetFloat64("time-pos")
+	if after != 120.5 {
+		t.Fatalf("expected time-pos restored to 120.5, got %v", after)
+	}
+}
+
+// TestReloadWithStreamsFallbackOnTimeout проверяет фолбэк на poll duration,
+// когда событие file-loaded НЕ приходит.
+func TestReloadWithStreamsFallbackOnTimeout(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "ytc-test-fallback.sock")
+	defer os.Remove(sockPath)
+
+	server := newMockMPVServer(t, sockPath)
+	server.fileLoadedDelay = 0 // событие file-loaded НЕ приходит
+	server.duration = 450.0    // duration доступен для poll-фолбэка
+	defer server.close()
+
+	cl, err := Open(sockPath)
+	if err != nil {
+		t.Fatalf("failed to open IPC client: %v", err)
+	}
+	defer cl.Close()
+
+	timePos, _ := cl.GetFloat64("time-pos")
+	if timePos != 120.5 {
+		t.Fatalf("expected initial time-pos=120.5, got %v", timePos)
+	}
+
+	newVideoURL := "https://rr1---sn-test.googlevideo.com/videoplayback?itag=398"
+	newAudioURL := "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140"
+	err = cl.ReloadWithStreams(newVideoURL, newAudioURL)
+	if err != nil {
+		t.Fatalf("ReloadWithStreams failed: %v", err)
+	}
+
+	received := strings.Join(server.received, "|")
+
+	// Проверяем, что set_property time-pos был вызван (через фолбэк)
+	if !strings.Contains(received, `"set_property","time-pos"`) {
+		t.Fatalf("expected set_property time-pos via fallback, got: %s", received)
+	}
+
+	// Проверяем, что duration был опрошен (фолбэк сработал)
+	if !strings.Contains(received, `"get_property","duration"`) {
+		t.Fatalf("expected get_property duration for fallback poll, got: %s", received)
+	}
+
+	// Проверяем, что time-pos восстановлен
+	after, _ := cl.GetFloat64("time-pos")
+	if after != 120.5 {
+		t.Fatalf("expected time-pos restored to 120.5 via fallback, got %v", after)
+	}
+}
